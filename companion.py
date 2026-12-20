@@ -44,14 +44,16 @@ ABOUT = """SC Companion {version}
 An unofficial, independent fan tool. Not endorsed or supported by Roberts Space Industries or \
 Cloud Imperium Games.
 
-It only reads: Star Citizen's local telemetry, the game's logs, and the telemetry passphrase in your \
-game profile. It never sends game actions, and nothing leaves this computer.
+It reads Star Citizen's local telemetry, the game's logs and user.cfg, the telemetry passphrase in your \
+game profile, which programs are running, and which window is in front. It changes user.cfg only if you \
+agree. It never sends game actions, and nothing leaves this computer.
 
-It keeps your playtime, places, ships and records in:
+It keeps your playtime, places, ships, records and aUEC balance in:
 {share}
+{totals}
 and its settings in:
 {config}
-Delete those to remove everything it stored.
+Delete those to remove them. Exported reports and the copy of your old user.cfg stay where they were made.
 
 Support and privacy questions: {url}"""
 
@@ -1239,7 +1241,8 @@ class Window(QWidget):
         box = QMessageBox(self)
         box.setWindowTitle("About SC Companion")
         box.setTextFormat(Qt.TextFormat.PlainText)
-        box.setText(ABOUT.format(version=VERSION, share=self.ledger.dir, config=self.watcher.config_dir,
+        box.setText(ABOUT.format(version=VERSION, share=self.ledger.dir, totals=self.ledger.totals_path,
+                                 config=self.watcher.config_dir,
                                  url=URL + "/issues" if URL else "whoever gave you this copy"))
         licences = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "LICENCES.txt"
         if licences.exists():

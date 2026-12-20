@@ -58,17 +58,50 @@ To look around without the game, start it with `--demo`.
 
 ## What it reads, and what it keeps
 
-- It reads the game's telemetry on your own computer (`127.0.0.1:2942`), the game's logs, the
-  telemetry passphrase in your game profile, and the list of running programs, to see whether the game
-  is open.
+- It reads the game's telemetry on your own computer (`127.0.0.1:2942`), the game's logs and `user.cfg`, and
+  the telemetry passphrase in your game profile.
+- It checks the running programs to see whether the game is open. On Linux it does that by reading their command
+  lines, on Windows their names and, for the game itself, its command line and folder. It stores none of this,
+  except the game's folder if you pick it yourself.
 - It checks which window is in front, so that it floats only over the game. On Linux it reads that
   window's program name and title, on Windows only the program name. It never reads what is in a window,
   and it doesn't store any of this.
 - It never sends game actions. Nothing leaves your computer: no account, server or analytics.
-- It keeps playtime, places, ships, records and aUEC changes in `~/.local/share/sc-companion` and
+- For each session it keeps your playtime, the places you were and when, your ships, records and deaths, and your
+  aUEC balance at the start and end. These are plain text files in `~/.local/share/sc-companion` and
   `~/.local/share/sc_playtime.json` (Windows: the same names in `%LOCALAPPDATA%`). Settings, and the
   passphrase if you typed it in, are in `~/.config/sc-companion` (Windows: `%APPDATA%\sc-companion`).
-- It keeps these until you delete them. Deleting them removes everything it stored.
+- It keeps these until you delete them. Two things are kept elsewhere: playtime reports you make with **Export**
+  are in your home folder (`sc_playtime_<date>.txt`), and the copy of your old `user.cfg` is beside the
+  original.
+
+## Security and quality
+
+SC Companion reads a passphrase and your game's logs, so security and privacy are taken seriously.
+
+- **Local only:** the only connection it makes is to the game on your own computer. There is no update
+  check, account or analytics.
+- **Your passphrase:** it is used only to connect to the game. It is saved only if you type it in, as a plain
+  text file, which on Linux only your user account can read.
+- **Your game files:** the only one it changes is `user.cfg`, and only after you agree. It keeps a copy of the
+  old file.
+- **Security scanning (CodeQL):** the Python code and the GitHub workflows are scanned on every push to `main`
+  and every pull request.
+- **Code quality (SonarCloud, Ruff) and tests:** these run on every push to `main` and every pull request too.
+  The results are in the badges at the top. The protocol code generated from CIG's files is left out of the
+  scans.
+- **Builds:** GitHub builds the downloads from the code in this repository, with every Python package locked
+  to a known version and checksum. Each file has to start and show demo data before it can be released.
+
+To report a vulnerability privately, see [SECURITY.md](SECURITY.md).
+
+## AI assistance
+
+This project is developed with the help of AI. To keep it correct and safe:
+
+- The maintainer decides what goes in, tries it with the real game, and is accountable for all the code in
+  this repository.
+- All of the project's own code goes through the checks above, whoever or whatever wrote it.
 
 ## Limits
 
