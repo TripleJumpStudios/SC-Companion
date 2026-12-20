@@ -9,6 +9,8 @@ from pathlib import Path
 from unittest import mock
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
+if os.name == "nt":     # offscreen finds no fonts there by itself, and then every letter is a wide box
+    os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Fonts"))
 
 import history
 import mock_game

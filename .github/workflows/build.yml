@@ -13,6 +13,7 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false      # one system's failure shouldn't cost the other its file; a release needs both
       matrix:
         # the older Ubuntu keeps the Linux file working on older distributions
         os: [ubuntu-22.04, windows-latest]
