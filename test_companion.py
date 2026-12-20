@@ -13,7 +13,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 import history
 import mock_game
 import telemetry as tel
-from playtime import Ledger, report
+from playtime import Ledger, hm, report
 
 
 def wait_for(check, seconds=8):
@@ -610,7 +610,8 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(window.ledger.session["verse"], counted[1])
         for kind in ("verse", "arena", "client"):       # the widest they get
             window.times["Session", kind].setText("88:88:88")
-            window.times["Total", kind].setText("8888h 88m")
+            window.times["Total", kind].setText(hm(8888 * 3600))
+        app.processEvents()     # until then the card still reports its old width
         self.assertLessEqual(window.playtime.minimumSizeHint().width(), companion.NARROWEST - 20)
         self.assertTrue(window.where.isHidden())        # not the last place in the verse
         self.assertNotIn("body", window.tiles_shown)
@@ -658,7 +659,7 @@ class WindowTests(unittest.TestCase):
 
         # nothing is cut off at any width or text size, and only the text size changes the text
         with mock.patch.object(companion, "SHRINK_AFTER", 0):
-            for new_width, size in ((330, 100), (520, 100), (350, 80), (350, 160)):
+            for new_width, size in ((companion.NARROWEST, 100), (520, 100), (350, 80), (350, 160)):
                 window.text_size = size
                 window._resize_text(0)
                 window.resize(new_width, window.height())

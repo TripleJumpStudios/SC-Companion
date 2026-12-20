@@ -226,6 +226,8 @@ def hms(seconds):
 
 def hm(seconds):
     m = int(max(0, seconds)) // 60
+    if m >= 6000:       # from 100 hours the minutes don't matter, and don't fit the Playtime card
+        return f"{m // 60}h"
     return f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m}m"
 
 

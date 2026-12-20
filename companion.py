@@ -80,7 +80,7 @@ QLabel#title, QLabel#dim, QLabel#small { color: #b9c5d0; }
 """
 # and over the game, where only the cards have a background
 FLOAT_STYLE = "QFrame#card, QFrame#head { background: rgba(17, 22, 27, SOLID%); border-radius: 8px; }"
-WIDTH, NARROWEST = 350, 330     # at 100% text size
+WIDTH, NARROWEST = 350, 340     # at 100% text size
 SIZES = (80, 90, 100, 110, 125, 140, 160)       # text sizes to choose from, in percent
 SHRINK_AFTER = 3    # seconds before the window gets shorter, so it doesn't jump about
 
