@@ -1,5 +1,10 @@
 # SC Companion
 
+[![CodeQL](https://github.com/TripleJumpStudios/SC-Companion/actions/workflows/codeql.yml/badge.svg)](https://github.com/TripleJumpStudios/SC-Companion/actions/workflows/codeql.yml)
+[![Ruff](https://github.com/TripleJumpStudios/SC-Companion/actions/workflows/ruff.yml/badge.svg)](https://github.com/TripleJumpStudios/SC-Companion/actions/workflows/ruff.yml)
+[![Coverage](https://github.com/TripleJumpStudios/SC-Companion/actions/workflows/coverage.yml/badge.svg)](https://github.com/TripleJumpStudios/SC-Companion/actions/workflows/coverage.yml)
+[![Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=TripleJumpStudios_SC-Companion&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=TripleJumpStudios_SC-Companion)
+
 A small side window for Star Citizen. It shows where you are, quantum travel, your ship, shields and
 weapons, vitals, your tracked contract and your playtime, with little animated icons. A logbook keeps
 your records and your favourite ships and places.

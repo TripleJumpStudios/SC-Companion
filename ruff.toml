@@ -1,0 +1,7 @@
+target-version = "py310"
+line-length = 120
+extend-exclude = ["sc", "originals"]    # sc/ is generated
+
+[lint]
+# errors, unused code, likely bugs and outdated syntax
+select = ["E", "F", "W", "B", "UP", "PLE"]

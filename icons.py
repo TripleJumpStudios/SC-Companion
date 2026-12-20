@@ -218,7 +218,7 @@ class Shields(QWidget):
         if len(faces) != len(self.flash):
             self.flash = [0.0] * len(faces)
         elif self.faces:
-            for i, (old, new) in enumerate(zip(self.faces, faces)):
+            for i, (old, new) in enumerate(zip(self.faces, faces, strict=True)):
                 if new < old - 0.005:
                     self.flash[i] = 1.0     # that side was just hit
         if faces != self.faces:
@@ -242,7 +242,7 @@ class Shields(QWidget):
         centres, span = {1: ((90,), 360), 2: ((90, 270), 160)}.get(
             len(self.faces), ((90, 270, 180, 0), 72))
         box = QRectF(6, 6, 64, 64)
-        for level, flash, centre in zip(self.faces, self.flash, centres):
+        for level, flash, centre in zip(self.faces, self.flash, centres, strict=False):
             start = int((centre - span / 2) * 16)
             p.setPen(QPen(QColor(TRACK), 5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
             p.drawArc(box, start, span * 16)

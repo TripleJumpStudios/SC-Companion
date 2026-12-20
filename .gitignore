@@ -9,4 +9,8 @@
 /build/
 /dist/
 __pycache__/
+.coverage
+coverage.xml
+ruff-report.json
+.ruff_cache/
 .venv/
