@@ -6,13 +6,14 @@
 [![Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=TripleJumpStudios_SC-Companion&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=TripleJumpStudios_SC-Companion)
 
 A small side window for Star Citizen. It shows where you are, quantum travel, your ship, shields and
-weapons, vitals, your tracked contract and your playtime, with little animated icons. A logbook keeps
-your records and your favourite ships and places.
+weapons, vitals, your tracked contract and your playtime, with little animated icons. Arena Commander
+time is counted separately from time in the verse. A logbook keeps your records and your favourite ships
+and places, and a performance page shows your frame rate, the server's, your connection and video memory.
 
 **Unofficial and independent.** Not endorsed or supported by Roberts Space Industries or Cloud
 Imperium Games. Free, and always will be.
 
-![The window on foot, in quantum travel, in a fight, and showing the logbook, with demo data](images/screenshot.png)
+![The window on foot, in quantum travel, in a fight, and showing the performance page and the logbook, with demo data](images/screenshot.png)
 
 ## Install
 
@@ -26,14 +27,32 @@ Download the file for your system from the [Releases page](https://github.com/Tr
 Then:
 
 1. If it can't find the game, press **Find game folder** and pick the `LIVE` folder.
-2. Press **Turn on telemetry**. This adds `server.game.telemetry.enabled = 1` to the game's `user.cfg`
-   and keeps a copy of the old file. You can add the line yourself instead.
+2. Press **Turn on telemetry**. This adds `server.game.telemetry.enabled = 1`, and
+   `server.game.telemetry.debug.displayinfo = 1` for the performance page, to the game's `user.cfg` and
+   keeps a copy of the old file. You can add the lines yourself instead. If telemetry was already on,
+   the button for the second line is on the **Performance** page.
 3. Restart the game. The window connects when the main menu appears.
 
-If it asks for a passphrase, copy it from the game: Options > Comms, FOIP, VR & Head Tracking.
+If it asks for a passphrase, copy it from the game: Options > Comms, FOIP, VR & Head Tracking. **Game
+Telemetry Actions** can stay off; SC Companion never uses it.
 
 On first run it rebuilds your past playtime from the game's own logs. Those only go back to your
 current installation.
+
+**On top** keeps the window above a full-screen game. While you are in the game it floats there,
+see-through and without buttons; switch away from the game (Alt+Tab) and it is a normal window again, to
+click, move or resize. It floats wherever you leave it. **Options** sets how see-through it is. To switch
+On top on or off while playing, click the tray icon, or give a keyboard shortcut the command
+`SC-Companion-Linux --overlay` (`SC-Companion-Windows.exe --overlay`). On Windows the game has to run
+borderless, not in exclusive full screen.
+
+To keep it a normal window that stays on top, such as on a second screen, turn off **Overlay** in
+**Options**.
+
+The window's height follows what there is to show. **Options** has a text size setting.
+
+The main page changes with what you are doing: combat comes first under attack, the trip during quantum
+travel, and your surroundings on foot.
 
 To look around without the game, start it with `--demo`.
 
@@ -42,6 +61,9 @@ To look around without the game, start it with `--demo`.
 - It reads the game's telemetry on your own computer (`127.0.0.1:2942`), the game's logs, the
   telemetry passphrase in your game profile, and the list of running programs, to see whether the game
   is open.
+- It checks which window is in front, so that it floats only over the game. On Linux it reads that
+  window's program name and title, on Windows only the program name. It never reads what is in a window,
+  and it doesn't store any of this.
 - It never sends game actions. Nothing leaves your computer: no account, server or analytics.
 - It keeps playtime, places, ships, records and aUEC changes in `~/.local/share/sc-companion` and
   `~/.local/share/sc_playtime.json` (Windows: the same names in `%LOCALAPPDATA%`). Settings, and the

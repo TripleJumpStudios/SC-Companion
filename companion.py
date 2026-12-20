@@ -8,11 +8,13 @@ Unofficial fan tool; not endorsed or supported by RSI or Cloud Imperium Games.
 """
 import argparse
 import os
+import re
 import signal
 import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 # Native Wayland gives a window no way to stay on top or restore its position; XWayland does.
@@ -20,14 +22,15 @@ if os.environ.get("DISPLAY"):
     os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
 from PySide6.QtCore import QLockFile, QSettings, Qt, QTimer
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
-                             QLineEdit, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
-                             QWidget)
+                             QLineEdit, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSlider,
+                             QSystemTrayIcon, QVBoxLayout, QWidget)
 
+import focus
 import history
 import telemetry as tel
-from icons import AMBER, DIM, GREEN, RED, TEAL, Icon, Shields, app_image
+from icons import AMBER, DIM, GREEN, RED, TEAL, Graph, Icon, Shields, app_image, level_colour
 from places import LOCK_DIR, SHARE, WINDOWS
 from playtime import Ledger, hm, hms, report
 
@@ -62,13 +65,24 @@ QLabel#dim { color: #8593a0; }
 QLabel#small { color: #8593a0; font-size: 11px; }
 QLabel#big { font-size: 21px; font-weight: 600; }
 QLabel#mid { font-size: 15px; font-weight: 600; }
-QPushButton { background: #232c35; border: none; border-radius: 5px; padding: 5px 10px; }
+QPushButton { background: #232c35; border: none; border-radius: 5px; padding: 5px 8px; }
 QPushButton:hover { background: #2e3a45; }
 QPushButton:checked { color: #5cc8d6; }
 QScrollBar:vertical { background: transparent; width: 6px; }
 QScrollBar::handle:vertical { background: #2e3a45; border-radius: 3px; }
 QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
 """
+# added to STYLE when see-through; the grey text is lighter to stay readable
+CLEAR_STYLE = """
+QWidget#root, QWidget#body, QScrollArea { background: transparent; }
+QFrame#card { background: rgba(26, 33, 40, SOLID%); }
+QLabel#title, QLabel#dim, QLabel#small { color: #b9c5d0; }
+"""
+# and over the game, where only the cards have a background
+FLOAT_STYLE = "QFrame#card, QFrame#head { background: rgba(17, 22, 27, SOLID%); border-radius: 8px; }"
+WIDTH, NARROWEST = 350, 330     # at 100% text size
+SIZES = (80, 90, 100, 110, 125, 140, 160)       # text sizes to choose from, in percent
+SHRINK_AFTER = 3    # seconds before the window gets shorter, so it doesn't jump about
 
 
 def distance(m):
@@ -89,6 +103,46 @@ def short_place(chain):
 
 def velocity(v):
     return f"{v:,.0f} m/s" if v < 1e5 else f"{distance(v)}/s"
+
+
+REQUEST = LOCK_DIR / "sc-companion.request"     # how a second start talks to the running one
+
+# which cards the live page shows first, by what is going on
+ORDER = {"danger": "combat ship you travel where contract trail",
+         "hurt": "you where combat ship travel contract trail",
+         "travel": "travel ship where contract you combat trail",
+         "flying": "where combat ship contract you travel trail",
+         "parked": "where ship contract you travel combat trail",
+         "foot": "where you contract ship travel combat trail"}
+DANGER_HOLD = 15    # seconds the combat card stays first after the last hit or missile warning
+
+PERF_SPAN = 300     # seconds of frame rates the performance page looks back over
+RECENT = 5          # seconds the colours at the top go by, so one hitch doesn't make them flicker
+FPS_LIMITS, SERVER_LIMITS = (45, 30), (10, 5)       # below these, frame rates turn yellow, then red
+
+
+def rate_colour(fps, limits):
+    if fps is None or fps >= limits[0]:
+        return None
+    return AMBER if fps >= limits[1] else RED
+
+
+def held_back_by(v):
+    """What most likely sets the frame rate: whatever is busy for nearly the whole frame."""
+    if not v.frame_ms:
+        return ""
+    # the graphics card goes first: the game doesn't say whether render thread time includes waiting for it
+    for name, ms in (("graphics card", v.gpu_ms), ("processor (main thread)", v.main_ms),
+                     ("processor (render thread)", v.render_ms)):
+        if ms and ms >= 0.85 * v.frame_ms:
+            return f"Likely held back by: {name}"
+    if v.gpu_ms is None:
+        return "Not held back by the processor"
+    return "Nothing is flat out, so probably a frame limit or V-Sync"
+
+
+def mean_and_lowest(values):
+    return f"Last 5 minutes: average {sum(values) / len(values):.0f}, lowest {min(values):.0f}" if values else ""
 
 
 # what the logbook lists, in order: key, name, how to write the value
@@ -123,20 +177,27 @@ class Tile(QWidget):
 
 
 class Bar(QWidget):
-    """Name, thin bar, percentage. Amber at 50% or less, red at 20% or less."""
+    """Name, thin bar, percentage. Amber at 50% or less, red at 20% or less.
 
-    def __init__(self, name):
+    With full_is_bad, amber from 85% and red from 95% instead.
+    """
+
+    def __init__(self, name, full_is_bad=False):
         super().__init__()
-        self.value = 0.0
+        self.value, self.full_is_bad = 0.0, full_is_bad
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         self.name, self.number = QLabel(name, objectName="dim"), QLabel()
-        self.name.setFixedWidth(68)
-        self.number.setFixedWidth(40)
         self.number.setAlignment(Qt.AlignmentFlag.AlignRight)
         row.addWidget(self.name)
         row.addStretch(1)
         row.addWidget(self.number)
+        self.zoom(1)
+
+    def zoom(self, z):
+        self.z = z
+        self.name.setFixedWidth(int(68 * z))
+        self.number.setFixedWidth(int(40 * z))
 
     def set(self, value):
         self.value = max(0.0, min(1.0, value))
@@ -147,10 +208,16 @@ class Bar(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(Qt.PenStyle.NoPen)
-        x, w, y = 74, self.width() - 74 - 46, self.height() // 2 - 2
+        p.scale(self.z, self.z)
+        x, w, y = 74, int(self.width() / self.z) - 74 - 46, int(self.height() / self.z) // 2 - 2
         p.setBrush(QColor("#2a343e"))
         p.drawRoundedRect(x, y, w, 5, 2.5, 2.5)
-        p.setBrush(QColor(RED if self.value <= 0.2 else AMBER if self.value <= 0.5 else TEAL))
+        colour = level_colour(self.value)
+        if self.full_is_bad:
+            colour = AMBER if self.value >= 0.85 else TEAL
+            if self.value >= 0.95:
+                colour = RED
+        p.setBrush(QColor(colour))
         if self.value > 0:
             p.drawRoundedRect(x, y, max(5, int(w * self.value)), 5, 2.5, 2.5)
 
@@ -167,6 +234,7 @@ class Card(QFrame):
     def label(self, name=None):
         widget = QLabel(objectName=name)
         widget.setWordWrap(True)
+        widget.setMinimumWidth(1)       # a long unbroken name must not push the cards out of the window
         widget.setTextFormat(Qt.TextFormat.PlainText)   # game text is never treated as markup
         self.box.addWidget(widget)
         return widget
@@ -175,6 +243,7 @@ class Card(QFrame):
         for name, value in values.items():
             if name not in self.bars:
                 self.bars[name] = Bar(name)
+                self.bars[name].zoom(self.window().z)
                 self.box.addWidget(self.bars[name])
             self.bars[name].set(value)
         for name, bar in self.bars.items():
@@ -197,22 +266,41 @@ class Window(QWidget):
         self.gone_since = self.game_gone_since = None
         self.deaths_seen, self.downs_seen = watcher.deaths, watcher.downs
         self.jump_from = None       # distance left when the current quantum jump was first seen
+        self.danger_until = 0.0
+        self.order = None           # the live page's current card order
+        self.floating = False       # over the game: no frame, no buttons, see-through
+        self.normal_geometry = self.anchor = None
+        self.z, self.fitted_at = 1.0, 0.0
+        self.front = None           # tells whether the game has focus
         self.logbook_at = 0.0
+        self.samples = deque()      # (when, your fps, server fps or None), one a second while in game
         self.place,self.place_since = "", time.monotonic()
         self.scanned = None         # past sessions, once the background read is done
         self.import_note = ""
 
         self.setWindowTitle("SC Companion" + (" (demo)" if demo else ""))
         self.setStyleSheet(STYLE)
-        self.setMinimumWidth(300)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)  # can't be changed later; see paintEvent
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)  # it must never take focus from the game
+        self.setMinimumWidth(NARROWEST)
+        self.text_size = settings.value("text-size", 100, type=int)
+        if self.text_size not in SIZES:
+            self.text_size = 100
         self._build()
-        self.resize(350, 860)
+        self.resize(WIDTH, 600)
         if settings.value("geometry") is not None:
             self.restoreGeometry(settings.value("geometry"))
         pinned = settings.value("pinned", True, type=bool)
         self.pin.setChecked(pinned)
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, pinned)
+        self.solid.setValue(settings.value("solid", 75, type=int))
         self.pin.toggled.connect(self._pin)
+        self.overlay.setChecked(settings.value("overlay", True, type=bool))
+        self.overlay.toggled.connect(self._overlay)
+        self.solid.valueChanged.connect(self._solid)
+        if WINDOWS or QGuiApplication.platformName() == "xcb":
+            self.front = focus.watcher()
+        self._restyle()
 
         self.logs_from = watcher.live
         self._read_old_logs()
@@ -225,33 +313,80 @@ class Window(QWidget):
         self.motion.setChecked(settings.value("motion", True, type=bool))
         self._motion(self.motion.isChecked())
         self.motion.toggled.connect(self._motion)
+        self._build_tray()
         self.tick()
+
+    def _build_tray(self):
+        self.tray = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self.tray = QSystemTrayIcon(QIcon(QPixmap.fromImage(app_image())), self)
+        self.tray.setToolTip("SC Companion: click for on top or not")
+        self.tray_menu = QMenu()
+        self.tray_menu.addAction("On top or not", self.pin.toggle)
+        self.tray_menu.addAction("Overlay or not", self.overlay.toggle)
+        self.tray_menu.addAction("Close", self.close)
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(
+            lambda why: self.pin.toggle() if why == QSystemTrayIcon.ActivationReason.Trigger else None)
+        self.tray.show()
+
+    def _take_request(self):
+        """What a second start of the program asked for; see ask_running()."""
+        if self.demo:
+            return
+        try:
+            wanted = REQUEST.read_text(encoding="utf-8")
+            REQUEST.unlink()
+        except (OSError, UnicodeDecodeError):
+            return
+        if wanted == "toggle":
+            self.pin.toggle()
+        elif wanted == "show":
+            self.raise_()
+            self.activateWindow()
 
     def _build(self):
         outer = QVBoxLayout(self)
+        outer.setSizeConstraint(QVBoxLayout.SizeConstraint.SetNoConstraint)     # _fit() sets the size
         outer.setContentsMargins(10, 10, 10, 10)
         outer.setSpacing(8)
+        self.head = QFrame(objectName="head")
+        self.head_box = QVBoxLayout(self.head)
+        self.head_box.setContentsMargins(0, 0, 0, 0)
         head = QHBoxLayout()
         self.state, self.player = QLabel(objectName="mid"), QLabel(objectName="dim")
         self.player.setTextFormat(Qt.TextFormat.PlainText)
-        self.pin = QPushButton("On top", checkable=True)
-        self.motion = QPushButton("Motion", checkable=True)
-        self.motion.setToolTip("Animate the icons")
-        self.logbook = QPushButton("Logbook", checkable=True)
-        self.logbook.toggled.connect(lambda _on: self.tick())
+        self.fps = QLabel(objectName="dim")
+        self.fps.setToolTip("Your frame rate; the Performance page has the rest")
         head.addWidget(self.state)
         head.addStretch(1)
+        head.addWidget(self.fps)
+        self.trouble = QLabel()     # server and connection, only when bad
+        head.addWidget(self.trouble)
+        head.addStretch(1)
         head.addWidget(self.player)
-        outer.addLayout(head)
+        self.head_box.addLayout(head)
         buttons = QHBoxLayout()
-        buttons.addWidget(self.logbook)
+        buttons.setSpacing(4)
+        self.logbook = QPushButton("Logbook", checkable=True)
+        self.performance = QPushButton("Performance", checkable=True)
+        self.options = QPushButton("Options", checkable=True)
+        self.page_buttons = (self.logbook, self.performance, self.options)
+        for button in self.page_buttons:
+            button.toggled.connect(lambda on, button=button: self._turn_page(button, on))
+            buttons.addWidget(button)
         buttons.addStretch(1)
-        buttons.addWidget(self.motion)
+        self.pin = QPushButton("On top", checkable=True)
+        self.pin.setToolTip("See-through and above other windows. While you are in the game it floats over it; "
+                            "switch away from the game to click, move or resize it. "
+                            "To keep it a normal window, turn off Overlay in Options.")
         buttons.addWidget(self.pin)
-        outer.addLayout(buttons)
+        self.head_box.addLayout(buttons)
+        outer.addWidget(self.head)
         self.hint = QLabel(objectName="dim")
         self.hint.setWordWrap(True)
-        outer.addWidget(self.hint)
+        self.head_box.addWidget(self.hint)
         self.enter_pass = QPushButton("Enter passphrase…")
         self.enter_pass.clicked.connect(self._ask_passphrase)
         outer.addWidget(self.enter_pass)
@@ -266,15 +401,16 @@ class Window(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(body)
+        scroll.setMinimumHeight(1)
         outer.addWidget(scroll, 1)
         cards = QVBoxLayout(body)
+        self.scroll, self.card_box = scroll, cards
         cards.setContentsMargins(0, 0, 0, 0)
         cards.setSpacing(8)
 
-        self.where = Card("Where you are")
+        self.where = Card("Where")
         self.w_name, self.w_chain = self.where.label("big"), self.where.label("dim")
-        self.w_law, self.w_zone = self.where.label(), self.where.label()
-        self.w_time = self.where.label("dim")
+        self.w_zone, self.w_time = self.where.label(), self.where.label("dim")
 
         self.travel = Card("Quantum travel")
         self.t_icon = Icon("warp", 44)
@@ -282,6 +418,7 @@ class Window(QWidget):
         self.t_dest, self.t_info = QLabel(objectName="mid"), QLabel(objectName="dim")
         for label in (self.t_dest, self.t_info):
             label.setWordWrap(True)
+            label.setMinimumWidth(1)
             label.setTextFormat(Qt.TextFormat.PlainText)
             words.addWidget(label)
         row.addWidget(self.t_icon)
@@ -302,6 +439,7 @@ class Window(QWidget):
         words.addLayout(alert)
         for label in (self.f_stores, self.f_guns):
             label.setWordWrap(True)
+            label.setMinimumWidth(1)
             label.setTextFormat(Qt.TextFormat.PlainText)
             words.addWidget(label)
         row.addWidget(self.f_shields, 0, Qt.AlignmentFlag.AlignTop)
@@ -325,6 +463,7 @@ class Window(QWidget):
                 ("radiation", "radiation", "Radiation"))):
             self.tiles[key] = Tile(kind, name)
             tiles.addWidget(self.tiles[key], i // 4, i % 4)
+        self.tile_grid, self.tiles_shown = tiles, None
         for col in range(4):
             tiles.setColumnStretch(col, 1)
         self.you.box.addLayout(tiles)
@@ -335,9 +474,6 @@ class Window(QWidget):
 
         self.trail = Card("Recent places")
         self.trail_text = self.trail.label("dim")
-
-        self.server = Card("Server")
-        self.server_text = self.server.label("dim")
 
         self.records = Card("Records")
         grid = QGridLayout()
@@ -362,9 +498,11 @@ class Window(QWidget):
         self.ship_text, self.place_text = self.top_ships.label(), self.top_places.label()
 
         self.now_cards = [self.where, self.travel, self.combat, self.ship, self.you, self.contract,
-                          self.trail, self.server]
+                          self.trail]
         self.log_cards = [self.records, self.mishaps, self.top_ships, self.top_places]
-        for card in self.now_cards + self.log_cards:
+        self._build_performance()
+        self._build_options()
+        for card in self.now_cards + self.log_cards + self.perf_cards + self.option_cards:
             cards.addWidget(card)
         cards.addStretch(1)
         self.moving_parts = [self.t_icon, self.f_icon, self.f_shields] + [
@@ -373,31 +511,81 @@ class Window(QWidget):
         times = Card("Playtime")        # outside the scroll area, so it is always visible
         grid = QGridLayout()
         grid.setVerticalSpacing(3)
-        for col, text in ((1, "In the verse"), (2, "Game open")):
+        for col, text in ((1, "In the verse"), (2, "Arena"), (3, "Game open")):
             grid.addWidget(QLabel(text, objectName="dim"), 0, col, Qt.AlignmentFlag.AlignRight)
         self.times = {}
         for row, name in ((1, "Session"), (2, "Total")):
             grid.addWidget(QLabel(name, objectName="dim"), row, 0)
-            for col, kind in ((1, "verse"), (2, "client")):
+            for col, kind in ((1, "verse"), (2, "arena"), (3, "client")):
                 label = self.times[name, kind] = QLabel(objectName="mid")
                 grid.addWidget(label, row, col, Qt.AlignmentFlag.AlignRight)
         times.box.addLayout(grid)
-        row = QHBoxLayout()
-        self.export_button = QPushButton("Export")
-        self.export_button.clicked.connect(self._export)
-        reset = QPushButton("Reset total…")
-        reset.clicked.connect(self._reset)
-        row.addWidget(self.export_button)
-        row.addWidget(reset)
-        row.addStretch(1)
-        about = QPushButton("About")
-        about.clicked.connect(self._about)
-        row.addWidget(about)
-        times.box.addLayout(row)
+        self.playtime = times
         outer.addWidget(times)
+
+    def _build_options(self):
+        window, files = Card("Window"), Card("Playtime and app")
+        self.solid = QSlider(Qt.Orientation.Horizontal)
+        self.solid.setRange(10, 100)
+        self.solid.setToolTip("How solid the background is while On top is on")
+        row = QHBoxLayout()
+        for part in (QLabel("See-through", objectName="dim"), self.solid, QLabel("Solid", objectName="dim")):
+            row.addWidget(part)
+        window.box.addLayout(row)
+        self.size_text, row = QLabel(f"Text size {self.text_size}%", objectName="dim"), QHBoxLayout()
+        self.smaller, self.bigger = QPushButton("Smaller"), QPushButton("Bigger")
+        self.smaller.clicked.connect(lambda: self._resize_text(-1))
+        self.bigger.clicked.connect(lambda: self._resize_text(1))
+        row.addWidget(self.size_text)
+        row.addStretch(1)
+        row.addWidget(self.smaller)
+        row.addWidget(self.bigger)
+        window.box.addLayout(row)
+        self.motion = QPushButton("Motion", checkable=True)
+        self.motion.setToolTip("Animate the icons")
+        self.overlay = QPushButton("Overlay", checkable=True)
+        self.overlay.setToolTip("While On top is on and you are in the game, float over it without buttons. "
+                                "Turn this off to keep a normal window on top, such as on a second screen.")
+        self.export_button, self.reset_button = QPushButton("Export"), QPushButton("Reset total…")
+        self.about_button = QPushButton("About")
+        self.export_button.clicked.connect(self._export)
+        self.reset_button.clicked.connect(self._reset)
+        self.about_button.clicked.connect(self._about)
+        for card, buttons in ((window, (self.overlay, self.motion)),
+                              (files, (self.export_button, self.reset_button, self.about_button))):
+            row = QHBoxLayout()
+            for button in buttons:
+                row.addWidget(button)
+            row.addStretch(1)
+            card.box.addLayout(row)
+        self.option_cards = [window, files]
+
+    def _build_performance(self):
+        self.p_none = Card("Performance")
+        self.p_why = self.p_none.label()
+        self.p_turn_on = QPushButton("Turn on performance data…")
+        self.p_turn_on.clicked.connect(self._turn_on_telemetry)
+        self.p_none.box.addWidget(self.p_turn_on)
+
+        self.p_game, self.p_server = Card("Your game"), Card("Server")
+        self.p_fps, self.p_frame = self.p_game.label("big"), self.p_game.label("dim")
+        self.p_graph, self.p_server_graph = Graph(PERF_SPAN), Graph(PERF_SPAN)
+        self.p_game.box.addWidget(self.p_graph)
+        self.p_recent, self.p_limit = self.p_game.label("dim"), self.p_game.label()
+        self.p_server_fps, self.p_server_info = self.p_server.label("big"), self.p_server.label("dim")
+        self.p_server.box.addWidget(self.p_server_graph)
+        self.p_server_recent, self.p_shard = self.p_server.label("dim"), self.p_server.label("dim")
+
+        self.p_net = Card("Connection")
+        self.p_ping, self.p_traffic = self.p_net.label("mid"), self.p_net.label("dim")
+        self.p_memory = Card("Video memory")
+        self.p_vram, self.p_vram_text = Bar("In use", full_is_bad=True), self.p_memory.label("dim")
+        self.p_memory.box.addWidget(self.p_vram)
+        self.perf_cards = [self.p_none, self.p_game, self.p_server, self.p_net, self.p_memory]
 
     # --- every quarter second ---
     def tick(self):
+        self._take_request()
         now = time.monotonic()
         elapsed, self.last_tick = now - self.last_tick, now
         w = self.watcher
@@ -405,53 +593,96 @@ class Window(QWidget):
         running = w.game_running
         usable = view is not None and not stale and bool(view.state)
         in_verse = running and (view.in_verse if usable else w.log_in_verse)
+        in_arena = running and (view.in_arena if usable else w.log_in_arena)
         chain = " › ".join(view.places) if usable and in_verse else ""
 
-        if w.live != self.logs_from:        # the game folder was picked or found since
-            self.logs_from = w.live
-            self._read_old_logs()
-        if self.scanned is not None:
-            sessions, self.scanned = self.scanned, None
-            added = self.ledger.import_sessions(sessions)
-            self.import_note = (f"Added {added} past sessions from the game's logs "
-                                f"({hm(sum(s['client'] for s in sessions))})." if added else "")
+        self._check_old_logs()
         if chain and chain != self.place:
             self.place, self.place_since = chain, now
-        if running and not w.old_widget_running:
-            self.game_gone_since = None
-            self.ledger.add(elapsed, in_verse, chain, view.ship if usable else "")
-            deaths, downs = w.deaths, w.downs
-            self.ledger.note(deaths - self.deaths_seen, view.uec if usable else 0, downs - self.downs_seen)
-            self.deaths_seen, self.downs_seen = deaths, downs
-            peak_g = w.take_peak_g()
-            if usable and in_verse:
-                self._keep_records(view, peak_g, chain or self.place)
-            else:
-                self.jump_from = None
-            if now - self.last_save >= 30:
-                self.ledger.save()
-                self.last_save = now
-        elif not running and self.ledger.session:
-            # wait out a quick relaunch or a missed process scan before closing the session
-            self.game_gone_since = self.game_gone_since or now
-            if now - self.game_gone_since > 10:
-                self.ledger.finish()
-                self.game_gone_since = None
-                self.place = ""
+        live = view if running and usable else None
+        if running:
+            self._count(live, elapsed, now, in_verse, in_arena, chain)
+        else:
+            self._close_session(now)
+        if live:
+            self._sample(live, now)
 
-        self._show_status(running, usable, stale, view, in_verse)
-        if self.logbook.isChecked():
-            for card in self.now_cards:
+        self._show_status(running, stale, view, live, in_verse, in_arena)
+        self._show_page(view if running else None, live, contract, now)
+        self._show_times()
+        self._float_if_over_game()
+        QTimer.singleShot(0, self._fit)     # once the cards shown or hidden above have settled
+        self._auto_close(running or w.launcher_running, now)
+
+    def _float_if_over_game(self):
+        over_game = (self.pin.isChecked() and self.overlay.isChecked()
+                     and self.front is not None and self.front.in_front())
+        if over_game != self.floating:
+            self._float(over_game)
+
+    def _check_old_logs(self):
+        if self.watcher.live != self.logs_from:     # the game folder was picked or found since
+            self.logs_from = self.watcher.live
+            self._read_old_logs()
+        if self.scanned is None:
+            return
+        sessions, self.scanned = self.scanned, None
+        self.ledger.import_arena(sessions)
+        added = self.ledger.import_sessions(sessions)
+        self.import_note = (f"Added {added} past sessions from the game's logs "
+                            f"({hm(sum(s['client'] for s in sessions))})." if added else "")
+
+    def _count(self, v, elapsed, now, in_verse, in_arena, chain):
+        """Add the time since the last tick, and what happened in it. `v` is None without telemetry."""
+        w = self.watcher
+        if w.old_widget_running:
+            return
+        self.game_gone_since = None
+        self.ledger.add(elapsed, in_verse, chain, v.ship if v else "", in_arena)
+        deaths, downs = w.deaths, w.downs
+        self.ledger.note(deaths - self.deaths_seen, v.uec if v else 0, downs - self.downs_seen)
+        self.deaths_seen, self.downs_seen = deaths, downs
+        peak_g = w.take_peak_g()
+        if v and in_verse:
+            self._keep_records(v, peak_g, chain or self.place)
+        else:
+            self.jump_from = None
+        if now - self.last_save >= 30:
+            self.ledger.save()
+            self.last_save = now
+
+    def _close_session(self, now):
+        """Wait out a quick relaunch or a missed process scan before closing the session."""
+        if not self.ledger.session:
+            return
+        self.game_gone_since = self.game_gone_since or now
+        if now - self.game_gone_since > 10:
+            self.ledger.finish()
+            self.game_gone_since = None
+            self.place = ""
+            self.samples.clear()
+
+    def _show_page(self, v, live, contract, now):
+        """Fill the open page and hide the others. `v` may be out of date; `live` is None then."""
+        page = self.now_cards
+        for button, cards in zip(self.page_buttons, (self.log_cards, self.perf_cards, self.option_cards),
+                                 strict=True):
+            if button.isChecked():
+                page = cards
+        for card in self.now_cards + self.log_cards + self.perf_cards + self.option_cards:
+            if card not in page:
                 card.hide()
+        if page is self.log_cards:
             if now - self.logbook_at >= 1 or self.records.isHidden():
                 self.logbook_at = now
                 self._show_logbook()
+        elif page is self.perf_cards:
+            self._show_performance(live, now)
+        elif page is self.option_cards:
+            for card in page:
+                card.show()
         else:
-            for card in self.log_cards:
-                card.hide()
-            self._show_game(view if running else None, contract, now)
-        self._show_times()
-        self._auto_close(running or w.launcher_running, now)
+            self._show_game(v, contract, now)
 
     def animate(self):
         now = time.monotonic()
@@ -481,6 +712,60 @@ class Window(QWidget):
         elif not jumping:
             self.jump_from = None
 
+    def _sample(self, v, now):
+        """Keep the last few minutes of frame rates, leaving out menus and loading screens."""
+        while self.samples and now - self.samples[0][0] > PERF_SPAN:
+            self.samples.popleft()
+        due = not self.samples or now - self.samples[-1][0] >= 1
+        if due and v.state == "game" and v.fps:
+            self.samples.append((now, v.fps, v.server_fps))
+
+    def _why_no_performance(self):
+        w = self.watcher
+        if w.live == tel.NOT_FOUND:
+            return "Find the game folder first."
+        if w.cfg_missing:
+            return "The game only sends these figures with an extra setting in user.cfg."
+        if not w.game_running:
+            return "Start the game to see frame rates, server speed and connection."
+        return "No figures from the game yet. If you only just turned them on, restart the game."
+
+    def _show_performance(self, v, now):
+        have = v is not None and v.fps is not None
+        self.p_none.setVisible(not have)
+        self.p_game.setVisible(have)
+        self.p_server.setVisible(have and v.server_fps is not None)
+        self.p_net.setVisible(have and v.ping is not None)
+        self.p_memory.setVisible(have and v.vram is not None)
+        if not have:
+            put(self.p_why, self._why_no_performance())
+            self.p_turn_on.setVisible(self.watcher.live != tel.NOT_FOUND and bool(self.watcher.cfg_missing)
+                                      and not self.floating)
+            return
+        put(self.p_fps, f"{v.fps:.0f} fps")
+        parts = [f"{name} {ms:.1f}" for name, ms in (
+            ("main", v.main_ms), ("render", v.render_ms), ("graphics", v.gpu_ms)) if ms]
+        put(self.p_frame, f"{v.frame_ms:.1f} ms a frame" + (f" ({', '.join(parts)})" if parts else ""))
+        mine = [(now - at, fps) for at, fps, _ in self.samples]
+        self.p_graph.set(mine)
+        put(self.p_recent, mean_and_lowest([fps for _, fps in mine]))
+        put(self.p_limit, held_back_by(v))
+        if v.server_fps is not None:
+            put(self.p_server_fps, f"{v.server_fps:.0f} fps")
+            put(self.p_server_info, f"Frames took {v.server_ms[0]:.0f} to {v.server_ms[1]:.0f} ms · "
+                f"{v.server_hitches} slow")
+            theirs = [(now - at, fps) for at, _, fps in self.samples if fps is not None]
+            self.p_server_graph.set(theirs)
+            put(self.p_server_recent, mean_and_lowest([fps for _, fps in theirs]))
+            put(self.p_shard, v.shard)
+        if v.ping is not None:
+            put(self.p_ping, f"{v.ping:.0f} ms ping · {v.loss:.1f}% lost", AMBER if v.loss >= 1 else None)
+            put(self.p_traffic, f"{v.net[0] / 1e6:.2f} Mbit/s in · {v.net[1] / 1e6:.2f} Mbit/s out")
+        if v.vram is not None:
+            used, budget = v.vram
+            self.p_vram.set(used / budget)
+            put(self.p_vram_text, f"{used / 1024:.1f} of {budget / 1024:.1f} GB")
+
     def _show_logbook(self):
         life, session = self.ledger.lifetime(), self.ledger.session or {}
         mine = session.get("records", {})
@@ -501,60 +786,168 @@ class Window(QWidget):
         for card in self.log_cards:
             card.show()
 
-    def _show_status(self, running, usable, stale, view, in_verse):
+    def _hint(self, running, is_on):
+        """What is missing, if anything, and how to fix it."""
         w = self.watcher
-        if not running:
-            text, colour = ("Launcher open", AMBER) if w.launcher_running else ("Game not running", DIM)
-        elif stale:
-            text, colour = "No fresh data", AMBER
-        elif usable and view.state == "loading":
-            text, colour = "Loading", AMBER
-        elif in_verse:
-            text, colour = "In the verse", GREEN
-        elif usable and view.state == "game":
-            text, colour = "Arena Commander", TEAL
-        else:
-            text, colour = "Menu or queue", AMBER
-        put(self.state, text, colour)
-        put(self.player, view.player if view else "")
-
-        hint = ""
         if w.old_widget_running:
-            hint = "The old SC Tracker is running, so it is counting the time. Close it to count here."
-        elif not self.demo and w.live == tel.NOT_FOUND:
-            hint = "Couldn't find Star Citizen. Pick its LIVE folder" + (
+            return "The old SC Tracker is running, so it is counting the time. Close it to count here."
+        if not self.demo and w.live == tel.NOT_FOUND:
+            return "Couldn't find Star Citizen. Pick its LIVE folder" + (
                 "." if WINDOWS else " or its Wine prefix.")
-        elif not w.enabled_in_cfg:
-            hint = "Telemetry is off in the game, so only playtime works."
-        elif running and w.status == tel.NO_PASS:
-            hint = "No telemetry passphrase yet. In the game: Options > Comms, FOIP, VR & Head Tracking."
-        elif running and w.status == tel.REJECTED:
-            hint = "The game refused the passphrase. Copy it again from Options > Comms, FOIP, VR & Head Tracking."
-        elif running and w.status in (tel.UNREACHABLE, tel.CONNECTING):
-            hint = "Waiting for the game's telemetry. Playtime is counting from the game log."
+        if not is_on:
+            return "Telemetry is off in the game, so only playtime works."
+        waiting = "Waiting for the game's telemetry. Playtime is counting from the game log."
+        return {
+            tel.NO_PASS: "No telemetry passphrase yet. In the game: Options > Comms, FOIP, VR & Head Tracking.",
+            tel.REJECTED: "The game refused the passphrase. Copy it again from "
+                          "Options > Comms, FOIP, VR & Head Tracking.",
+            tel.UNREACHABLE: waiting, tel.CONNECTING: waiting}.get(w.status, "") if running else ""
+
+    def _state_words(self, running, stale, live, in_verse, in_arena):
+        """The words at the top left, and their colour."""
+        if not running:
+            return ("Launcher open", AMBER) if self.watcher.launcher_running else ("Game not running", DIM)
+        if stale:
+            return "No fresh data", AMBER
+        if live and live.state == "loading":
+            return "Loading", AMBER
+        if in_verse:
+            return "In the verse", GREEN
+        return ("Arena Commander", TEAL) if in_arena else ("Menu or queue", AMBER)
+
+    def _show_status(self, running, stale, view, live, in_verse, in_arena):
+        w = self.watcher
+        put(self.state, *self._state_words(running, stale, live, in_verse, in_arena))
+        self._show_rates(None if self.performance.isChecked() else live)
+        # the name makes room for trouble
+        put(self.player, view.player if view and not self.floating and self.trouble.isHidden() else "")
+
+        # it can also be turned on in the game's own options, so a live connection settles it
+        is_on = w.enabled_in_cfg or (running and w.status in (tel.CONNECTED, tel.REJECTED))
+        hint = self._hint(running, is_on)
+        needed = ((self.pick_game, not self.demo and w.live == tel.NOT_FOUND),
+                  (self.turn_on, w.live != tel.NOT_FOUND and not is_on),
+                  (self.enter_pass, running and w.status in (tel.NO_PASS, tel.REJECTED)))
+        if self.floating and any(need for _, need in needed):
+            hint += " Switch away from the game to fix this here."
+        for button, need in needed:
+            button.setVisible(need and not self.floating)
         put(self.hint, hint or self.import_note)
-        self.pick_game.setVisible(not self.demo and w.live == tel.NOT_FOUND)
-        self.turn_on.setVisible(w.live != tel.NOT_FOUND and not w.enabled_in_cfg)
-        self.enter_pass.setVisible(running and w.status in (tel.NO_PASS, tel.REJECTED))
+
+    def _recent(self, column):
+        """The mean of the last few samples of your (1) or the server's (2) frame rate, or None."""
+        values = [sample[column] for sample in self.samples
+                  if self.last_tick - sample[0] <= RECENT and sample[column] is not None]
+        return sum(values) / len(values) if values else None
+
+    def _show_rates(self, v):
+        """At the top: your frame rate, and the server and connection when they are bad."""
+        in_game = v is not None and v.state == "game"       # menus and loading screens don't count as poor
+        put(self.fps, f"{v.fps:.0f} fps" if v is not None and v.fps else "",
+            rate_colour(self._recent(1), FPS_LIMITS) if in_game else None)
+        trouble, colour = [], AMBER
+        if in_game:
+            server = self._recent(2)
+            if rate_colour(server, SERVER_LIMITS):
+                trouble.append(f"Server {server:.0f} fps")
+                colour = rate_colour(server, SERVER_LIMITS)
+            if v.ping is not None and v.ping >= 200:
+                trouble.append(f"Ping {v.ping:.0f} ms")
+            if v.loss is not None and v.loss >= 3:
+                trouble.append(f"Loss {v.loss:.0f}%")
+        put(self.trouble, "\n".join(trouble), colour)
+
+    def _moment(self, v, now):
+        """What is going on, as a key of ORDER."""
+        if v.missile or v.hit:
+            self.danger_until = now + DANGER_HOLD
+        if v.ship and now < self.danger_until:
+            return "danger"
+        if any(v.vitals.get(name, 1) <= 0.5 for name in ("Health", "Oxygen")):
+            return "hurt"
+        if v.qt_state in ("Aligning", "Traveling"):
+            return "travel"
+        if v.ship:
+            return "parked" if v.landed or v.powered is False else "flying"
+        return "foot"
+
+    def _arrange(self, moment):
+        if self.order == moment:
+            return
+        self.order = moment
+        for i, name in enumerate(ORDER[moment].split()):
+            card = getattr(self, name)
+            self.card_box.removeWidget(card)
+            self.card_box.insertWidget(i, card)
+
+    def _show_tiles(self, v, on_foot):
+        """On foot: the surroundings. In a seat: only what is out of the ordinary."""
+        show = {
+            "heart": on_foot or (v.heart or 0) >= 120,
+            "drunk": bool(v.drunk),
+            "body": v.body_temp is not None and not 35 <= v.body_temp <= 38.5,
+            "outside": on_foot, "gravity": on_foot, "pressure": on_foot,
+            "radiation": bool(v.radiation)}
+        for key, value, text in (
+                ("heart", v.heart, "{:.0f}"), ("body", v.body_temp, "{:.1f}°"),
+                ("outside", v.temp, "{:.0f}°"), ("gravity", v.gravity, "{:.2f} G"),
+                ("pressure", v.pressure, "{:.2f} atm"), ("radiation", v.radiation, "{:.1f}"),
+                ("drunk", v.drunk, DRUNK[max(0, min(3, v.drunk or 0))])):
+            show[key] = show[key] and value is not None
+            self.tiles[key].set(value if show[key] else None, text)
+        shown = [key for key in self.tiles if show[key]]
+        if shown != self.tiles_shown:       # close the gaps
+            self.tiles_shown = shown
+            for i, key in enumerate(shown):
+                self.tile_grid.removeWidget(self.tiles[key])
+                self.tile_grid.addWidget(self.tiles[key], i // 4, i % 4)
+
+    def _show_guns(self, weapons):
+        """One line when every gun is ready; otherwise the ones that aren't."""
+        ready = sum(1 for _, is_ready, _ in weapons if is_ready)
+        lines = [f"{ready} of {len(weapons)} guns ready" if ready < len(weapons) else "All guns ready"]
+        waiting = {}
+        for name, is_ready, powered in weapons:
+            if not is_ready:
+                key = (name, "not ready" if powered else "no power")
+                waiting[key] = waiting.get(key, 0) + 1
+        lines += [f"{name}{f' ×{count}' if count > 1 else ''}: {state}"
+                  for (name, state), count in list(waiting.items())[:4]]
+        put(self.f_guns, "\n".join(lines) if weapons else "")
 
     def _show_game(self, v, contract, now):
-        in_game = v is not None and v.state == "game"
-        session = self.ledger.session
+        """The live page. `v` is None below when you aren't in the game."""
+        if v is not None and v.state != "game":
+            v = None
+        moment = self._moment(v, now) if v else "foot"
+        self._arrange(moment)
+        self._show_where(v, moment, now)
+        self._show_travel(v)
+        self._show_combat(v, moment)
+        self._show_ship(v)
+        self._show_you(v, moment)
+        self._show_contract(contract if v else None)
+        self._show_trail(moment)
 
-        self.where.setVisible(in_game)
-        if in_game:
-            last = self.place.split(" › ") if self.place else []
-            places = v.places or last
-            put(self.w_name, places[-1] if places else "Unknown location")
-            put(self.w_chain, " › ".join(places[:-1]))
-            put(self.w_law, f"Law: {v.law}" if v.law else "No jurisdiction")
-            put(self.w_zone, "Armistice zone" if v.armistice else "No armistice", GREEN if v.armistice else AMBER)
-            if v.places:
-                put(self.w_time, f"Here for {clock(now - self.place_since)}")
-            else:
-                put(self.w_time, "Last known place; the game isn't reporting one now" if places else "")
+    def _show_where(self, v, moment, now):
+        somewhere = v is not None and (v.in_verse or bool(v.places))    # not your last place in the verse
+        self.where.setVisible(somewhere)
+        if not somewhere:
+            return
+        places = v.places or (self.place.split(" › ") if self.place else [])
+        put(self.w_name, places[-1] if places else "Unknown location")
+        put(self.w_zone, "Armistice zone" if v.armistice else "No armistice", GREEN if v.armistice else AMBER)
+        about = f"Law: {v.law}" if v.law else "No jurisdiction"
+        if v.places:
+            about += f" · here for {clock(now - self.place_since)}"
+        elif places:
+            about = "Last known place; the game isn't reporting one now"
+        brief = moment == "danger"
+        put(self.w_chain, "" if brief else " › ".join(places[:-1]))
+        put(self.w_time, "" if brief else about)
 
-        travelling = in_game and v.qt_state in ("Aligning", "Traveling", "Cooldown")
+    def _show_travel(self, v):
+        travelling = v is not None and v.qt_state in ("Aligning", "Traveling", "Cooldown")
         self.travel.setVisible(travelling)
         if travelling:
             put(self.t_dest, f"To {v.qt_dest}" if v.qt_dest else v.qt_state)
@@ -566,13 +959,18 @@ class Window(QWidget):
             if v.qt_distance is not None:
                 bits.append(distance(v.qt_distance))
             put(self.t_info, " · ".join(bits))
-            self.t_icon.set(1.0 if v.qt_state == "Traveling" else
-                            0.6 * v.qt_progress if v.qt_state == "Aligning" else 0.0)
+            self.t_icon.set({"Traveling": 1.0, "Aligning": 0.6 * v.qt_progress}.get(v.qt_state, 0.0))
 
-        fighting = in_game and bool(v.weapons or v.shields or v.missile or v.hit)
+    def _show_combat(self, v, moment):
+        # guns can only matter when flying ready for a fight, or under attack
+        fighting = moment == "danger" or v is not None and (v.operator == "Turret" or (
+            moment == "flying" and not v.armistice and "SCM" in v.ship_notes
+            and v.operator in ("Combat", "Missile")))
         self.combat.setVisible(fighting)
         if fighting:
-            alert = "Missile incoming" if v.missile else "Taking hits" if v.hit else ""
+            alert = "Taking hits" if v.hit else ""
+            if v.missile:
+                alert = "Missile incoming"
             put(self.f_alert, alert, RED)
             self.f_icon.set(1 if alert else 0)
             self.f_icon.setVisible(bool(alert))
@@ -581,51 +979,46 @@ class Window(QWidget):
             stores = [f"{n} {what}" for n, what in ((v.decoys, "decoys"), (v.noise, "noise")) if n is not None]
             put(self.f_stores, " · ".join(stores),
                 RED if 0 in (v.decoys, v.noise) else None)
-            guns = {}
-            for name, ready, powered in v.weapons:
-                count = guns.setdefault(name, [0, 0, 0])
-                count[0] += 1
-                count[1] += ready
-                count[2] += powered
-            lines = []
-            for name, (total, ready, powered) in list(guns.items())[:6]:
-                state = "ready" if ready == total else "no power" if not powered else (
-                    f"{ready} of {total} ready" if ready else "not ready")
-                lines.append(f"{name}{f' ×{total}' if total > 1 else ''}: {state}")
-            put(self.f_guns, "\n".join(lines))
+            self._show_guns(v.weapons)
 
-        self.ship.setVisible(in_game and bool(v.ship))
-        if in_game and v.ship:
+    def _show_ship(self, v):
+        aboard = v is not None and bool(v.ship)
+        self.ship.setVisible(aboard)
+        if aboard:
             put(self.s_name, v.ship)
             bits = list(v.ship_notes)
-            if v.speed is not None and "Landed" not in bits:
+            if v.speed is not None and not v.landed:
                 bits.append(velocity(v.speed))
-            if v.altitude is not None:
+            if v.altitude is not None and not v.landed:
                 bits.append(f"{distance(v.altitude)} altitude")
             put(self.s_info, " · ".join(bits))
             self.ship.set_bars(v.fuel)
 
-        self.you.setVisible(in_game)
-        if in_game:
-            put(self.y_doing, " · ".join(x for x in (v.moving, v.operator) if x and x != "Inactive"))
-            put(self.y_env, "" if v.breathable is None else
-                "Breathable air" if v.breathable else "No breathable air outside")
-            for key, value, text in (
-                    ("heart", v.heart, "{:.0f}"), ("body", v.body_temp, "{:.1f}°"),
-                    ("outside", v.temp, "{:.0f}°"), ("gravity", v.gravity, "{:.2f} G"),
-                    ("pressure", v.pressure, "{:.2f} atm"), ("radiation", v.radiation, "{:.1f}"),
-                    ("drunk", v.drunk, DRUNK[max(0, min(3, v.drunk or 0))])):
-                self.tiles[key].set(value, text)
-            put(self.y_crime, f"CrimeStat {v.crime}" if v.crime else "", RED)
-            money = f"{v.uec:,} aUEC" if v.uec else ""
-            change = session["uec_end"] - session["uec_start"] if session else 0
-            if money and change:
-                money += f"  ({change:+,} this session)"
-            put(self.y_money, money)
-            self.you.set_bars(v.vitals)
+    def _show_you(self, v, moment):
+        self.you.setVisible(v is not None)
+        if v is None:
+            return
+        put(self.y_doing, " · ".join(x for x in (v.moving, v.operator) if x and x != "Inactive"))
+        on_foot, air = not v.ship, ""
+        if v.breathable is not None and (on_foot or moment == "parked"):    # parked: about to step outside
+            air = "Breathable air" if v.breathable else "No breathable air outside"
+        put(self.y_env, air)
+        self._show_tiles(v, on_foot)
+        put(self.y_crime, f"CrimeStat {v.crime}" if v.crime else "", RED)
+        put(self.y_money, "" if moment == "danger" else self._money(v.uec))
+        self.you.set_bars({name: level for name, level in v.vitals.items()
+                           if level <= 0.5 or on_foot and name in ("Health", "Oxygen")})
 
-        self.contract.setVisible(in_game and contract is not None)
-        if in_game and contract is not None:
+    def _money(self, uec):
+        if not uec:
+            return ""
+        session = self.ledger.session
+        change = session["uec_end"] - session["uec_start"] if session else 0
+        return f"{uec:,} aUEC" + (f"  ({change:+,} this session)" if change else "")
+
+    def _show_contract(self, contract):
+        self.contract.setVisible(contract is not None)
+        if contract is not None:
             put(self.c_title, contract.title)
             put(self.c_goal, contract.current_objective.text)
             bits = [contract.giver_name] if contract.giver_name else []
@@ -635,32 +1028,20 @@ class Window(QWidget):
                 bits.append(f"{clock(contract.ends_at_unix_ms / 1000 - time.time())} left")
             put(self.c_info, " · ".join(bits))
 
+    def _show_trail(self, moment):
+        session = self.ledger.session
         trail = session["trail"] if session else []
-        self.trail.setVisible(len(trail) > 1)
+        self.trail.setVisible(len(trail) > 1 and moment in ("foot", "parked") and not self.floating)
         if len(trail) > 1:
             put(self.trail_text, "\n".join(
                 f"{time.strftime('%H:%M', time.localtime(at))}  {short_place(place)}"
                 for at, place in reversed(trail[-6:-1])))
 
-        bits = []
-        if in_game:
-            if v.shard:
-                bits.append(v.shard)
-            if v.server_fps is not None:
-                bits.append(f"server {v.server_fps:.0f} fps")
-            if v.ping is not None:
-                bits.append(f"{v.ping:.0f} ms")
-            if v.fps is not None:
-                bits.append(f"you {v.fps:.0f} fps")
-        self.server.setVisible(bool(bits))
-        put(self.server_text, " · ".join(bits))
-
     def _show_times(self):
-        s = self.ledger.session or {"client": 0, "verse": 0}
-        self.times["Session", "client"].setText(hms(s["client"]))
-        self.times["Session", "verse"].setText(hms(s["verse"]))
-        self.times["Total", "client"].setText(hm(self.ledger.client))
-        self.times["Total", "verse"].setText(hm(self.ledger.verse))
+        s = self.ledger.session or {}
+        for kind in ("verse", "arena", "client"):
+            self.times["Session", kind].setText(hms(s.get(kind, 0)))
+            self.times["Total", kind].setText(hm(getattr(self.ledger, kind)))
 
     def _auto_close(self, present, now):
         if present:
@@ -678,15 +1059,147 @@ class Window(QWidget):
         else:
             self.animating.stop()
 
+    def _turn_page(self, button, on):
+        """One page at a time; none means the live page."""
+        if on:
+            for other in self.page_buttons:
+                if other is not button:
+                    other.setChecked(False)
+        self.fitted_at = 0.0        # take the new page's height at once
+        self.tick()
+
     def _pin(self, on):
         self.settings.setValue("pinned", on)
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
-        self.show()     # changing a window flag hides the window
+        self._restyle()
+        self._set_flags()
+        self.tick()
+
+    def _overlay(self, on):
+        self.settings.setValue("overlay", on)
+        self.tick()
+
+    def _set_flags(self):
+        over, kind = self.floating, Qt.WindowType
+        flags = self.windowFlags()
+        wanted = [(kind.WindowStaysOnTopHint, self.pin.isChecked()),
+                  (kind.FramelessWindowHint, over), (kind.WindowDoesNotAcceptFocus, over)]
+        if not WINDOWS:
+            # Linux desktops put a focused full-screen game above "stay on top" windows. Only a window
+            # the desktop doesn't manage goes higher.
+            wanted.append((kind.X11BypassWindowManagerHint, over))
+        for flag, on in wanted:
+            flags = flags | flag if on else flags & ~flag
+        self.setWindowFlags(flags)
+        self.show()     # changing the flags hides the window
+
+    def _float(self, on):
+        """Over the game: just the cards, where the window was. Away from it: the normal window again.
+
+        A game that has captured the mouse gets every click, so there is nothing to press while floating.
+        """
+        self.floating = on
+        if on:
+            self.normal_geometry, self.anchor = self.saveGeometry(), self.geometry().topLeft()
+            self.options.setChecked(False)
+        for part in (*self.page_buttons, self.pin, self.playtime):
+            part.setVisible(not on)
+        self.head_box.setContentsMargins(*((10, 6, 10, 6) if on else (0, 0, 0, 0)))
+        self._restyle()
+        self._set_flags()
+        if on:
+            self.move(self.anchor)
+        else:
+            self.restoreGeometry(self.normal_geometry)
+        self.fitted_at = 0.0
+
+    def _clear(self):
+        """Whether the background is see-through. Windows can't do that for a window with a frame."""
+        return self.floating or self.pin.isChecked() and not WINDOWS
+
+    def _restyle(self):
+        style = STYLE + (CLEAR_STYLE if self._clear() else "") + (FLOAT_STYLE if self.floating else "")
+        style = style.replace("SOLID", str(self.solid.value()))
+        self.setStyleSheet(re.sub(r"(\d+)px", lambda m: f"{int(int(m[1]) * self.z)}px", style))
+
+    def _solid(self, value):
+        self.settings.setValue("solid", value)
+        self._restyle()
+        self.update()
+
+    def _resize_text(self, step):
+        i = max(0, min(len(SIZES) - 1, SIZES.index(self.text_size) + step))
+        self.text_size = SIZES[i]
+        self.settings.setValue("text-size", self.text_size)
+        self.size_text.setText(f"Text size {self.text_size}%")
+        self.fitted_at = 0.0
+        self._fit()
+
+    def _zoom(self, z):
+        self.z = z
+        self.setMinimumWidth(int(NARROWEST * z))
+        self._restyle()
+        for kind in (Icon, Shields, Graph, Bar):
+            for part in self.findChildren(kind):
+                part.zoom(z)
+
+    def _height_needed(self):
+        outer = self.layout()
+        edges = outer.contentsMargins()
+        width = self.width() - edges.left() - edges.right()
+        heights = []
+        for i in range(outer.count()):
+            item = outer.itemAt(i)
+            if item.widget().isHidden():
+                continue
+            box = self.card_box if item.widget() is self.scroll else item
+            heights.append(box.heightForWidth(width) if box.hasHeightForWidth() else box.sizeHint().height())
+        return edges.top() + sum(heights) + outer.spacing() * (len(heights) - 1) + edges.bottom()
+
+    def _fit(self):
+        """Draw everything at the chosen text size, and make the window as tall as its cards.
+
+        If that is taller than the screen, draw it smaller; only below 75% does it scroll instead.
+        """
+        screen = self.screen().availableGeometry()
+        room = screen.height() - (self.frameGeometry().height() - self.height())
+        needed = self._height_needed()
+        chosen = self.text_size / 100
+        z = max(0.75, min(chosen, int(20 * self.z * room / needed) / 20))
+        # going up again waits for a clear gain, or it could flip between two sizes
+        if z < self.z or z > self.z and (z == chosen or z >= self.z + 0.1):
+            self._zoom(z)
+            QTimer.singleShot(0, self._fit)
+            return
+        # a scroll bar narrows the cards, which wraps more text, which would keep the bar there
+        self.scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded if needed > room else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        height, now = min(needed, room), time.monotonic()
+        if height >= self.height():
+            self.fitted_at = now
+        elif not self.floating and now - self.fitted_at < SHRINK_AFTER:
+            return
+        if height != self.height():
+            self.setFixedHeight(height)
+            top = self.anchor.y() if self.floating else self.y()
+            frame = self.frameGeometry().height() - self.height()
+            top = max(screen.top(), min(top, screen.bottom() + 1 - height - frame))
+            if top != self.y():
+                self.move(self.x(), top)
+
+    def paintEvent(self, _event):
+        if not self.floating:
+            colour = QColor("#11161b")
+            if self._clear():
+                colour.setAlphaF(self.solid.value() / 100)
+            QPainter(self).fillRect(self.rect(), colour)
 
     def _read_old_logs(self):
-        """First run only: rebuild past sessions from the game's logs, off the UI thread."""
+        """First run only: rebuild past sessions from the game's logs, off the UI thread.
+
+        Once more where that ran before Arena Commander time was counted.
+        """
         w = self.watcher
-        if self.demo or w.live == tel.NOT_FOUND or not self.ledger.needs_import:
+        if self.demo or w.live == tel.NOT_FOUND or not (self.ledger.needs_import or self.ledger.needs_arena):
             return
         self.import_note = "Reading past sessions from the game's logs…"
 
@@ -708,9 +1221,11 @@ class Window(QWidget):
 
     def _turn_on_telemetry(self):
         live = self.watcher.live
+        lines = "\n".join(tel.missing_lines(live))
         answer = QMessageBox.question(
-            self, "Turn on telemetry", f"Add this line to {live / 'user.cfg'}?\n\n{tel.ENABLE_LINE}\n\n"
-            "It lets programs on this computer that know your passphrase read live game data. "
+            self, "Turn on telemetry", f"Set this in {live / 'user.cfg'}?\n\n{lines}\n\n"
+            "It lets programs on this computer that know your passphrase read live game data, "
+            "including frame rates and connection figures. "
             "The old file is kept beside it. Restart the game afterwards.")
         if answer != QMessageBox.StandardButton.Yes:
             return
@@ -718,7 +1233,7 @@ class Window(QWidget):
             tel.enable_telemetry(live)
         except OSError as error:
             QMessageBox.warning(self, "Turn on telemetry",
-                                f"Couldn't change the file: {error}\n\nAdd the line by hand instead.")
+                                f"Couldn't change the file: {error}\n\nAdd this by hand instead:\n{lines}")
 
     def _about(self):
         box = QMessageBox(self)
@@ -762,7 +1277,7 @@ class Window(QWidget):
     def closeEvent(self, event):
         self.timer.stop()
         self.animating.stop()
-        self.settings.setValue("geometry", self.saveGeometry())
+        self.settings.setValue("geometry", self.normal_geometry if self.floating else self.saveGeometry())
         if not self.watcher.old_widget_running:
             # still playing: leave the session open so a restart continues it
             if self.watcher.game_running:
@@ -770,6 +1285,8 @@ class Window(QWidget):
             else:
                 self.ledger.finish()
         self.watcher.stop()
+        if self.tray:
+            self.tray.hide()
         event.accept()
 
 
@@ -789,8 +1306,17 @@ def make_window(demo=False):
     return Window(watcher, Ledger(share), settings, demo)
 
 
+def ask_running(wanted):
+    """Pass "show" or "toggle" to the running window. It looks four times a second."""
+    new = REQUEST.with_suffix(f".{os.getpid()}")
+    new.write_text(wanted, encoding="utf-8")
+    os.replace(new, REQUEST)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Star Citizen side window")
+    parser.add_argument("--overlay", action="store_true",
+                        help="switch On top on or off in the running window (for a keyboard shortcut)")
     parser.add_argument("--demo", action="store_true", help="show made-up data; touches no real files")
     parser.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -801,9 +1327,13 @@ def main():
     lock = QLockFile(str(LOCK_DIR / "sc-companion.lock"))
     lock.setStaleLockTime(0)
     if not demo and not lock.tryLock(100):
-        QMessageBox.information(None, "SC Companion", "SC Companion is already running.")
-        sys.exit(1)
+        ask_running("toggle" if args.overlay else "show")
+        sys.exit(0)
+    if not demo:
+        REQUEST.unlink(missing_ok=True)     # left over from a window that closed first
     window = make_window(demo)
+    if args.overlay:
+        window.pin.setChecked(True)
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: window.close())   # so a logout still saves
     window.show()

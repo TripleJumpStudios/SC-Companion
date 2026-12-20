@@ -1,4 +1,5 @@
 """A stand-in for the game's telemetry service, for --demo and the tests."""
+import math
 import time
 from concurrent import futures
 
@@ -9,10 +10,28 @@ from sc.game.telemetry.v1 import api_pb2, types_pb2 as t
 PASSPHRASE = "demo-demo-demo"
 
 
+def add_performance(d, step):
+    """Figures that wander a little, as real ones do. The menu has no server."""
+    wave = math.sin(time.time() / 3) + 0.5 * math.sin(time.time() * 1.7)
+    d.fps = {0: 58, 3: 118, 4: 64}.get(step, 82) + 5 * wave
+    d.frame_time_ms = 1000 / d.fps
+    d.gpu_ms = d.frame_time_ms * (0.6 if step == 0 else 0.96)
+    d.main_thread_ms = d.frame_time_ms * (0.97 if step == 0 else 0.7)
+    d.render_thread_ms = d.frame_time_ms * 0.45
+    d.vram.used_mb, d.vram.budget_mb = 9100 + step * 150, 11264
+    if step != 3:
+        d.network.ping_ms, d.network.packet_loss_percent = 48 + 3 * wave, 0.2
+        d.network.bits_per_second_in, d.network.bits_per_second_out = 1_240_000, 186_000
+        d.server.fps = 21 + 3 * wave
+        d.server.min_frame_time_ms, d.server.max_frame_time_ms, d.server.hitch_count = 31, 88, 2
+        d.shard_name = "Demo shard 070"
+
+
 def scene(step):
     """One demo frame: 0 station on foot, 1 quantum travel, 2 landed on a moon, 3 menu, 4 dogfight."""
     f = api_pb2.TelemetryStreamResponse()
     f.header.game_time_unix_ms = int(time.time() * 1000)
+    add_performance(f.game.debug, step)
     if step == 3:
         f.game.state = t.GAME_STATE_FRONT_END
         return f
@@ -53,6 +72,7 @@ def scene(step):
     ship.shields.level, ship.health = 1.0, 0.93
     ship.master_mode.mode = t.VEHICLE_MASTER_MODE_NAVIGATION
     ship.shields.faces.extend([1, 1, 1, 1])
+    ship.power.powerplants = ship.power.shield_generators = ship.power.weapons = True
     for name, ready in (("CF-337 Panther Repeater", True), ("CF-337 Panther Repeater", True),
                         ("Tarantula GT-870", False)):
         f.weapons.weapons.add(name=name, is_powered=True, ready_to_fire=ready)

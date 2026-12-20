@@ -3,6 +3,7 @@ relative_files = true
 # the program itself: not the generated code, the build script or the tests
 include =
     companion.py
+    focus.py
     history.py
     icons.py
     mock_game.py

@@ -18,15 +18,39 @@ def verse_marker(line):
     return None
 
 
+def arena_marker(line):
+    """True: in Arena Commander. False: not, or it just ended. None: the line doesn't say."""
+    rules = line.partition(b'gamerules="')[2]
+    if rules and b"Disconnect" not in line:     # a disconnect names the mode that ended, or the next one
+        return rules.startswith(b"EA_")
+    if rules or b"<Join PU>" in line or verse_marker(line) is False:
+        return False
+    return None
+
+
 def seconds(stamp):
     """Log times are UTC."""
     return datetime.fromisoformat(stamp.decode()).replace(tzinfo=timezone.utc).timestamp()
 
 
+class Stay:
+    """Adds up the time between a marker's True and its next False."""
+
+    def __init__(self):
+        self.total, self.since = 0.0, None
+
+    def mark(self, inside, stamp):
+        if inside and self.since is None:
+            self.since = stamp
+        elif inside is False and self.since:
+            self.total += seconds(stamp) - seconds(self.since)
+            self.since = None
+
+
 def read_log(path):
     """One log as a session, or None if it holds no play. A crash ends at its last line."""
-    first = last = joined = None
-    verse = 0.0
+    first = last = None
+    verse, arena = Stay(), Stay()
     with open(path, "rb") as f:
         for line in f:
             stamp = STAMP.match(line)
@@ -35,19 +59,15 @@ def read_log(path):
                 first = first or last
             if b"-PSOCacheGen" in line:     # the updater building shaders, not play
                 return None
-            mark = verse_marker(line)
-            if mark and joined is None:
-                joined = last
-            elif mark is False and joined:
-                verse += seconds(last) - seconds(joined)
-                joined = None
+            verse.mark(verse_marker(line), last)
+            arena.mark(arena_marker(line), last)
     if first is None:
         return None
-    if joined:
-        verse += seconds(last) - seconds(joined)
+    verse.mark(False, last)
+    arena.mark(False, last)
     start, end = seconds(first), seconds(last)
-    return {"start": start, "end": end, "client": end - start, "verse": verse, "deaths": 0,
-            "uec_start": 0, "uec_end": 0, "places": {}, "ships": {}, "trail": [], "imported": True}
+    return {"start": start, "end": end, "client": end - start, "verse": verse.total, "arena": arena.total,
+            "deaths": 0, "uec_start": 0, "uec_end": 0, "places": {}, "ships": {}, "trail": [], "imported": True}
 
 
 def scan(live, game_running=False):

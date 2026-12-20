@@ -139,6 +139,63 @@ class ImportTests(Temp):
         self.assertEqual(again.import_sessions(found), 0)
         self.assertEqual((again.client, len(again.history())), (6600, 1))
 
+    ARENA = (b"<2026-02-01T10:00:00.000Z> start\n"
+             b"<2026-02-01T10:01:00.000Z> <Channel Created> gamerules=\"SC_Frontend\"\n"
+             b"<2026-02-01T10:05:00.000Z> Mode[EA_PirateSwarm] picked in the lobby\n"
+             b"<2026-02-01T10:10:00.000Z> <Channel Disconnected> gamerules=\"EA_PirateSwarm\"\n"
+             b"<2026-02-01T10:10:00.000Z> <Channel Created> gamerules=\"EA_PirateSwarm\"\n"
+             b"<2026-02-01T10:20:00.000Z> <Channel Disconnected> gamerules=\"EA_PirateSwarm\"\n"
+             b"<2026-02-01T10:20:00.000Z> <Channel Created> gamerules=\"SC_Frontend\"\n"
+             b"<2026-02-01T10:30:00.000Z> <Join PU>\n"
+             b"<2026-02-01T10:40:00.000Z> <Channel Disconnected> gamerules=\"SC_Default\"\n"
+             b"<2026-02-01T10:50:00.000Z> <Channel Created> gamerules=\"EA_FreeFlight\"\n"
+             b"<2026-02-01T10:55:00.000Z> crash\n")
+
+    def test_arena_time_in_logs(self):
+        path = self.dir / "Game.log"
+        path.write_bytes(self.ARENA)
+        session = history.read_log(path)
+        self.assertEqual((session["arena"], session["verse"], session["client"]), (900, 600, 3300))
+        log, lines, seen = tel.LogTail(path), self.ARENA.splitlines(keepends=True), []
+        path.write_bytes(b"")
+        for line in lines:
+            with open(path, "ab") as f:
+                f.write(line)
+            log.poll()
+            seen.append(log.in_arena)
+        self.assertEqual(seen, [False] * 4 + [True] + [False] * 4 + [True, True])
+
+    def test_old_arena_time_is_added_once(self):
+        path = self.dir / "Game.log"
+        path.write_bytes(self.ARENA)
+        session = history.read_log(path)
+        ledger = Ledger(self.dir)
+        before = {k: v for k, v in session.items() if k != "arena"}     # as versions before this one kept it
+        ledger.import_sessions([before])
+        self.assertTrue(ledger.needs_arena)
+        ledger.import_arena([session])
+        ledger.add(60, False, in_arena=True)
+        ledger.save()
+        again = Ledger(self.dir)
+        self.assertFalse(again.needs_arena)
+        again.import_arena([session])
+        self.assertEqual((again.arena, again.session["arena"], again.client), (960, 60, 3360))
+        self.assertIn("Arena Commander   : 00:16:00", report(again))
+        again.reset()
+        self.assertEqual((again.arena, Ledger(self.dir).arena, Ledger(self.dir).needs_arena), (0, 0, False))
+
+    def test_arena_time_counted_live_is_not_added_from_the_log(self):
+        path = self.dir / "Game.log"
+        path.write_bytes(self.ARENA)
+        session = history.read_log(path)
+        clock = [session["start"] + 60]
+        ledger = Ledger(self.dir, now=lambda: clock[0])
+        ledger.add(0, False)
+        clock[0] += 600
+        ledger.add(600, False, in_arena=True)
+        ledger.import_arena([session])
+        self.assertEqual(ledger.arena, 600)
+
     def test_recorded_sessions_are_not_imported_again(self):
         found = self.scan()
         clock = [found[0]["start"] + 60]
@@ -215,17 +272,23 @@ class LocalFileTests(Temp):
     def test_turning_telemetry_on(self):
         cfg = self.dir / "user.cfg"
         tel.enable_telemetry(self.dir)      # no file yet
-        self.assertTrue(tel.telemetry_enabled(self.dir))
-        for old in (b"r_x = 1", b"a\r\nserver.game.telemetry.enabled = 0\r\nb = 2\r\n"):
+        self.assertEqual(tel.missing_lines(self.dir), [])
+        for old in (b"r_x = 1", b"a\r\nserver.game.telemetry.enabled = 0\r\nb = 2\r\n",
+                    b"server.game.telemetry.enabled = 1\n",     # turned on before performance data existed
+                    b"server.game.telemetry.debug.displayinfo = 0\nserver.game.telemetry.enabled = 1"):
             cfg.write_bytes(old)
             (self.dir / "user.cfg.before-sc-companion").unlink(missing_ok=True)
             tel.enable_telemetry(self.dir)
-            self.assertTrue(tel.telemetry_enabled(self.dir))
+            self.assertEqual(tel.missing_lines(self.dir), [])
             self.assertEqual((self.dir / "user.cfg.before-sc-companion").read_bytes(), old)
             for line in old.splitlines():
                 if b"telemetry" not in line:
                     self.assertIn(line, cfg.read_bytes().splitlines())
-            self.assertEqual(cfg.read_bytes().count(b"telemetry"), 1)
+            self.assertEqual(cfg.read_bytes().count(b"telemetry"), 2)
+        cfg.write_bytes(b"new = 1\n")       # an earlier copy is never overwritten
+        tel.enable_telemetry(self.dir)
+        self.assertEqual((self.dir / "user.cfg.before-sc-companion").read_bytes(), old)
+        self.assertEqual((self.dir / "user.cfg.before-sc-companion-2").read_bytes(), b"new = 1\n")
 
     def test_windows_process_scan(self):
         import psutil
@@ -245,7 +308,7 @@ class LocalFileTests(Temp):
                 return str(live / "Bin64/StarCitizen.exe")
 
         def scan(*processes):
-            with mock.patch("psutil.process_iter", lambda _attrs: processes):
+            with mock.patch("psutil.process_iter", return_value=processes):
                 return tel.windows_programs()
         self.assertEqual(scan(Fake("StarCitizen.exe", ["x", "-PSOCacheGen "]), Fake(None)), ({""}, None))
         self.assertEqual(scan(Fake("StarCitizen.exe"), Fake("RSI Launcher.exe")),
@@ -319,6 +382,42 @@ class StreamTests(Temp):
         self.assertEqual(tel.view_of(mock_game.api_pb2.TelemetryStreamResponse()).state, "")
 
 
+class PerformanceTests(unittest.TestCase):
+    def test_figures_reach_the_view(self):
+        frame = mock_game.api_pb2.TelemetryStreamResponse()
+        self.assertIsNone(tel.view_of(frame).fps)
+        d = frame.game.debug
+        d.fps, d.frame_time_ms = 50, 20
+        v = tel.view_of(frame)
+        self.assertEqual((v.fps, v.gpu_ms, v.vram, v.ping, v.server_fps), (50, None, None, None, None))
+        d.gpu_ms, d.vram.used_mb, d.vram.budget_mb = 19, 4096, 8192
+        d.network.ping_ms, d.network.packet_loss_percent, d.network.bits_per_second_in = 40, 2, 1000
+        d.server.fps, d.server.min_frame_time_ms, d.server.max_frame_time_ms, d.server.hitch_count = 25, 30, 90, 3
+        v = tel.view_of(frame)
+        self.assertEqual((v.gpu_ms, v.vram, v.ping, v.loss, v.net), (19, (4096, 8192), 40, 2, (1000, 0)))
+        self.assertEqual((v.server_fps, v.server_ms, v.server_hitches), (25, (30, 90), 3))
+
+    def test_which_window_is_the_game(self):
+        from focus import is_game
+        for kind, title, expected in (("StarCitizen.exe", "", True), ("steam_app_12", "Star Citizen ", True),
+                                      ("steam_app_12", "Other", False), ("firefox", "Star Citizen news", False),
+                                      ("rsi launcher.exe", "RSI Launcher", False)):
+            self.assertEqual(is_game(kind, title), expected)
+
+    def test_gun_names(self):
+        for raw, clean in (("GATS_BallisticGatling_S3_100742336", "Ballistic Gatling S3"),
+                           ("CF-337 Panther Repeater", "CF-337 Panther Repeater"), ("12_34", "12"), ("", "")):
+            self.assertEqual(tel.weapon_name(raw), clean)
+
+    def test_what_holds_the_frame_rate_back(self):
+        from companion import held_back_by
+        for gpu, main, render, words in ((19, 12, 18, "graphics card"), (9, 19, 8, "main thread"),
+                                         (9, 8, 18, "render thread"), (9, 8, 7, "frame limit"),
+                                         (None, 8, 7, "Not held back")):
+            self.assertIn(words, held_back_by(tel.View(frame_ms=20, gpu_ms=gpu, main_ms=main, render_ms=render)))
+        self.assertEqual(held_back_by(tel.View()), "")
+
+
 class WindowTests(unittest.TestCase):
     """Draws every demo scene. SC_SHOTS=<folder> also saves the pictures."""
 
@@ -329,6 +428,10 @@ class WindowTests(unittest.TestCase):
         window = companion.make_window(demo=True)
         self.addCleanup(window.watcher.server.stop, None)
         window.timer.stop()
+
+        def order():
+            cards = [window.card_box.itemAt(i).widget() for i in range(window.card_box.count())]
+            return [card for card in cards if card in window.now_cards and not card.isHidden()]
         w, shots = window.watcher, os.environ.get("SC_SHOTS")
         w.stop()
         window.show()
@@ -347,10 +450,31 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(window.w_name.text(), "Seraphim Station")
         self.assertEqual(window.w_zone.text(), "Armistice zone")
         self.assertTrue(window.ship.isHidden())
+        self.assertEqual(window.tiles_shown, ["heart", "drunk", "outside", "gravity", "pressure"])
         show("quantum", mock_game.scene(1))
         self.assertIn("1:13 to go", window.t_info.text())
+        self.assertEqual(order()[:2], [window.travel, window.ship])
+        self.assertTrue(window.combat.isHidden())
         show("moon", mock_game.scene(2))
+        self.assertTrue(window.combat.isHidden())       # landed: the guns don't matter
         self.assertFalse(window.ship.isHidden())
+        parked = mock_game.scene(2)                     # as the real game sends a cold ship
+        parked.vehicle.state.power.powerplants = False
+        parked.vehicle.state.flight.instruments.hydrogen_fuel = 0
+        parked.actor.state.operator_mode = mock_game.t.ACTOR_OPERATOR_MODE_COMBAT
+        for gun in parked.weapons.weapons:
+            gun.name, gun.is_powered, gun.ready_to_fire = "GATS_BallisticGatling_S3_" + "100742336" * 9, False, False
+        show("parked", parked)
+        self.assertIn("Powered off", window.s_info.text())
+        self.assertEqual([name for name, bar in window.ship.bars.items() if not bar.isHidden()], ["Hull"])
+        self.assertTrue(window.combat.isHidden())
+        parked.vehicle.state.annunciators.misl = 5      # attacked while parked
+        show("ambush", parked)
+        self.assertEqual(order()[0], window.combat)
+        self.assertIn("Ballistic Gatling S3 ×3: no power", window.f_guns.text())
+        self.assertLessEqual(window.scroll.widget().width(), window.scroll.viewport().width())
+        window.danger_until = 0
+        show("moon", mock_game.scene(2))
         self.assertTrue(window.travel.isHidden())
         self.assertEqual(window.w_chain.text(), "Stanton › Crusader › Daymar")
         lost = mock_game.scene(2)
@@ -362,7 +486,19 @@ class WindowTests(unittest.TestCase):
         show("fight", mock_game.scene(4))
         self.assertEqual(window.f_alert.text(), "Missile incoming")
         self.assertIn("24 decoys", window.f_stores.text())
-        self.assertIn("Panther Repeater ×2: ready", window.f_guns.text())
+        self.assertEqual(window.f_guns.text(), "2 of 3 guns ready\nTarantula GT-870: not ready")
+        self.assertEqual(order()[:2], [window.combat, window.ship])
+        calm = mock_game.scene(4)
+        calm.vehicle.state.annunciators.Clear()
+        show("calm", calm)
+        self.assertEqual(order()[0], window.combat)     # stays first for a moment
+        window.danger_until = 0
+        show("calm", calm)
+        self.assertEqual(order()[0], window.where)
+        self.assertFalse(window.combat.isHidden())      # still flying ready for a fight
+        calm.actor.state.location.armistice_zone = True
+        show("calm", calm)
+        self.assertTrue(window.combat.isHidden())
         for kind in ("heart", "mug", "thermometer", "radiation", "gravity", "pressure", "warning", "warp"):
             for value in (0, 1, 3, 150, -80):       # every icon draws at any value
                 icon = companion.Icon(kind)
@@ -381,6 +517,162 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(window.where.isHidden())
         window.logbook.setChecked(False)
         self.assertTrue(window.records.isHidden())
+
+        window.logbook.setChecked(True)
+        window.performance.setChecked(True)     # one page at a time
+        self.assertFalse(window.logbook.isChecked())
+        now = time.monotonic()
+        window.samples.clear()
+        window.samples.extend((now - ago, 60 + ago % 20, 20 + ago % 7) for ago in range(290, 1, -1))
+        window.samples.appendleft((now - 400, 1, 1))       # too old to count
+        busy = mock_game.scene(4)
+        busy.game.debug.server.fps = 25
+        show("performance", busy)
+        self.assertTrue(window.records.isHidden() and window.where.isHidden() and window.p_none.isHidden())
+        self.assertEqual(window.p_fps.text(), f"{busy.game.debug.fps:.0f} fps")
+        self.assertTrue(window.fps.isHidden())          # this page has it big
+        self.assertIn("graphics card", window.p_limit.text())
+        self.assertIn("lowest 20", window.p_server_recent.text())
+        show("performance-menu", mock_game.scene(3))
+        self.assertTrue(window.p_server.isHidden() and window.p_net.isHidden())
+        bare = mock_game.scene(0)
+        bare.game.ClearField("debug")
+        w.cfg_missing = [tel.DETAILS_LINE]
+        show("performance-off", bare)
+        self.assertFalse(window.p_none.isHidden())
+        self.assertTrue(window.p_game.isHidden())
+        self.assertEqual(window.p_turn_on.isHidden(), w.live == tel.NOT_FOUND)
+        w.cfg_missing = [tel.ENABLE_LINE]       # turned on in the game's options instead
+        show("options", bare)
+        self.assertNotIn("Telemetry is off", window.hint.text())
+        w.cfg_missing = []
+        window.options.setChecked(True)
+        self.assertFalse(window.performance.isChecked())
+        show("options-page", mock_game.scene(0))
+        self.assertTrue(window.pin.isVisible() and window.about_button.isVisible())
+        window.options.setChecked(False)
+        busy.game.debug.fps = 87
+        show("fps", busy)
+        self.assertEqual((window.fps.text(), window.fps.isVisible()), ("87 fps", True))
+        show("no-fps", bare)
+        self.assertTrue(window.fps.isHidden())
+
+        def rates(name, mine, server, frame=busy):
+            """Show a frame after a few seconds at these frame rates."""
+            window.samples.clear()
+            window.samples.extend((time.monotonic() - ago, mine, server) for ago in (4, 3, 2, 1, 0))
+            show(name, frame)
+        rates("rates-good", 60, 25)
+        self.assertEqual(window.fps.styleSheet(), "")
+        self.assertTrue(window.trouble.isHidden() and window.player.isVisible())
+        busy.game.debug.fps = busy.game.debug.server.fps = 2        # one bad frame changes no colour
+        show("rates-hitch", busy)
+        self.assertTrue(window.fps.styleSheet() == "" and window.trouble.isHidden())
+        rates("rates-poor", 40, 8)
+        self.assertIn(companion.AMBER, window.fps.styleSheet())
+        self.assertIn(companion.AMBER, window.trouble.styleSheet())
+        self.assertEqual(window.trouble.text(), "Server 8 fps")
+        self.assertTrue(window.player.isHidden())       # makes room
+        busy.game.debug.network.ping_ms, busy.game.debug.network.packet_loss_percent = 240, 5
+        window.resize(companion.NARROWEST, window.height())
+        rates("rates-bad", 20, 3)
+        self.assertIn(companion.RED, window.fps.styleSheet())
+        self.assertIn(companion.RED, window.trouble.styleSheet())
+        self.assertEqual(window.trouble.text(), "Server 3 fps\nPing 240 ms\nLoss 5%")
+        self.assertLessEqual(window.head.minimumSizeHint().width(), window.head.width())
+        rates("rates-menu", 20, 3, mock_game.scene(3))
+        self.assertTrue(window.fps.styleSheet() == "" and window.trouble.isHidden())
+        window.resize(companion.WIDTH, window.height())
+        window.samples.clear()
+        for name, faces in (("down-bubble", [0]), ("down-back", [0.8, 0]), ("down-left", [0.9, 0.6, 0, 0.15])):
+            down = mock_game.scene(4)
+            del down.vehicle.state.shields.faces[:]
+            down.vehicle.state.shields.faces.extend(faces)
+            show(name, down)
+            window.f_shields.flash = [0.0] * len(faces)     # past the white flash of the hit
+            window.f_shields.phase = 0.75                   # the dimmest moment of the pulse
+            ring = window.f_shields.grab().toImage()
+            x, y = {1: (38, 70), 2: (38, 70), 4: (6, 38)}[len(faces)]       # on the side that is down
+            colour = ring.pixelColor(x * ring.width() // 76, y * ring.height() // 76)
+            self.assertGreater(colour.red(), 1.5 * colour.blue(), name)     # the empty track is bluish
+            if shots:
+                ring.save(f"{shots}/ring-{name}.png")
+        arena = mock_game.scene(4)              # as the real game sends Pirate Swarm
+        arena.game.game_mode = "EA_PirateSwarm"
+        del arena.actor.state.location.hierarchy[:]
+        arena.actor.vitals.body_temperature.current = 0
+        show("arena", arena)
+        self.assertEqual(window.state.text(), "Arena Commander")
+        counted = window.ledger.session["arena"], window.ledger.session["verse"]
+        self.assertGreater(counted[0], 0)
+        show("arena", arena)
+        self.assertGreater(window.ledger.session["arena"], counted[0])
+        self.assertEqual(window.ledger.session["verse"], counted[1])
+        for kind in ("verse", "arena", "client"):       # the widest they get
+            window.times["Session", kind].setText("88:88:88")
+            window.times["Total", kind].setText("8888h 88m")
+        self.assertLessEqual(window.playtime.minimumSizeHint().width(), companion.NARROWEST - 20)
+        self.assertTrue(window.where.isHidden())        # not the last place in the verse
+        self.assertNotIn("body", window.tiles_shown)
+        self.assertFalse(window.combat.isHidden())
+
+        from PySide6.QtCore import Qt
+
+        def alpha():
+            return window.grab().toImage().pixelColor(2, 2).alpha()
+        window.front = mock.Mock()      # whether the game has focus
+        window.front.in_front.return_value = True
+        width = window.width()
+        show("float", mock_game.scene(4))
+        self.assertTrue(window.floating and window.isVisible())
+        self.assertTrue(window.playtime.isHidden() and window.pin.isHidden())
+        self.assertTrue(window.windowFlags() & Qt.WindowType.FramelessWindowHint)
+        self.assertEqual(alpha(), 0)
+        show("float-foot", mock_game.scene(0))
+        self.assertEqual(window.height(), window._height_needed())      # no empty part over the game
+        show("float-no-passphrase", None, tel.NO_PASS)
+        self.assertTrue(window.enter_pass.isHidden())
+        self.assertIn("Switch away", window.hint.text())
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(
+                companion, "REQUEST", Path(folder) / "sc.request"), mock.patch.object(window, "demo", False):
+            for wanted, pinned in (("toggle", False), ("show", False), ("toggle", True)):
+                companion.ask_running(wanted)       # as a second start of the program does
+                window._take_request()
+                self.assertEqual((window.pin.isChecked(), window.floating), (pinned, pinned))
+                self.assertEqual(os.listdir(folder), [])
+        window.overlay.setChecked(False)        # on top as a normal window, such as on a second screen
+        show("pinned-no-overlay", mock_game.scene(4))
+        self.assertFalse(window.floating or window.windowFlags() & Qt.WindowType.FramelessWindowHint)
+        self.assertTrue(window.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        self.assertTrue(window.pin.isVisible() and window.playtime.isVisible())
+        self.assertFalse(window.settings.value("overlay", True, type=bool))
+        window.overlay.setChecked(True)
+        self.assertTrue(window.floating)
+        window.front.in_front.return_value = False
+        show("menu", mock_game.scene(3))
+        self.assertFalse(window.floating or window.windowFlags() & Qt.WindowType.FramelessWindowHint)
+        self.assertEqual(window.width(), width)
+        self.assertTrue(0 < alpha() < 255 or os.name == "nt")
+        window.pin.setChecked(False)
+        self.assertEqual(alpha(), 255)
+
+        # nothing is cut off at any width or text size, and only the text size changes the text
+        with mock.patch.object(companion, "SHRINK_AFTER", 0):
+            for new_width, size in ((330, 100), (520, 100), (350, 80), (350, 160)):
+                window.text_size = size
+                window._resize_text(0)
+                window.resize(new_width, window.height())
+                for name, scene in (("foot", 0), ("fight", 4)):
+                    show(f"{name}-{new_width}-{size}", mock_game.scene(scene))
+                    for _ in range(5):
+                        app.processEvents()
+                    bar = window.scroll.verticalScrollBar()
+                    self.assertTrue(bar.maximum() == 0 or window.z == 0.75, (new_width, name, window.z))
+                    self.assertLessEqual(window.height(), window.screen().availableGeometry().height())
+                    self.assertLessEqual(window.z, size / 100)
+                    self.assertGreaterEqual(window.width(), window.head.minimumSizeHint().width())
+            window.text_size = 100
+            window._resize_text(0)
         show("menu", mock_game.scene(3))
         self.assertTrue(window.where.isHidden())
         show("no-passphrase", None, tel.NO_PASS)

@@ -14,6 +14,22 @@ BLUE, TRACK = "#6fa8ff", "#2a343e"
 TURN = 2 * math.pi
 SHIP = ((38, 20), (43, 38), (54, 50), (43, 48), (38, 54), (33, 48), (22, 50), (33, 38))
 
+# animation cycles per second for an icon's value; the others stand still
+SPEEDS = {"heart": lambda v: min(v, 240) / 60,
+          "mug": lambda v: 0.3 + 0.15 * v if v else 0,
+          "radiation": lambda v: min(1.0, 0.1 + v / 20) if v > 0 else 0,
+          "gravity": lambda v: min(2.5, 0.9 * math.sqrt(v)) if v > 0.02 else 0.15,
+          "warning": lambda v: 2.5 if v else 0,
+          "warp": lambda _: 0.9,
+          "thermometer": lambda v: 0.6 if v >= 45 or v <= -10 else 0}
+
+
+def level_colour(level):
+    """For something that should be full: red when nearly gone, yellow from half."""
+    if level <= 0.2:
+        return RED
+    return AMBER if level <= 0.5 else TEAL
+
 
 def app_image(size=256):
     """The program's own icon: the little ship inside its shield ring."""
@@ -39,35 +55,19 @@ class Icon(QWidget):
 
     def __init__(self, kind, size=36):
         super().__init__()
-        self.kind, self.value, self.phase = kind, 0.0, 0.0
-        self.setFixedSize(size, size)
+        self.kind, self.value, self.phase, self.size_at_1 = kind, 0.0, 0.0, size
+        self.zoom(1)
+
+    def zoom(self, z):
+        self.setFixedSize(int(self.size_at_1 * z), int(self.size_at_1 * z))
 
     def set(self, value):
         if value != self.value:
             self.value = value
             self.update()
 
-    def speed(self):
-        """Animation cycles per second."""
-        v = self.value
-        if self.kind == "heart":
-            return min(v, 240) / 60
-        if self.kind == "mug":
-            return 0.3 + 0.15 * v if v else 0
-        if self.kind == "radiation":
-            return min(1.0, 0.1 + v / 20) if v > 0 else 0
-        if self.kind == "gravity":
-            return min(2.5, 0.9 * math.sqrt(v)) if v > 0.02 else 0.15
-        if self.kind == "warning":
-            return 2.5 if v else 0
-        if self.kind == "warp":
-            return 0.9
-        if self.kind == "thermometer":
-            return 0.6 if v >= 45 or v <= -10 else 0
-        return 0
-
     def advance(self, dt):
-        speed = self.speed()
+        speed = SPEEDS[self.kind](self.value) if self.kind in SPEEDS else 0
         if speed:
             self.phase += dt * speed    # added up, so a changing heart rate never jumps
             self.update()
@@ -123,7 +123,9 @@ class Icon(QWidget):
 
     def _thermometer(self, p):
         temp = self.value
-        colour = RED if temp >= 45 else BLUE if temp <= 0 else TEAL
+        colour = BLUE if temp <= 0 else TEAL
+        if temp >= 45:
+            colour = RED
         self._line(p, DIM, 1.6)
         p.drawRoundedRect(QRectF(14, 4, 8, 22), 4, 4)
         p.setPen(Qt.PenStyle.NoPen)
@@ -144,10 +146,12 @@ class Icon(QWidget):
                 p.drawEllipse(QPointF(x, 4 + 28 * ((self.phase * 0.5 + i * 0.29) % 1)), 1.2, 1.2)
 
     def _radiation(self, p):
-        colour = QColor(DIM if self.value <= 0 else RED if self.value >= 10 else AMBER)
+        colour = RED if self.value >= 10 else AMBER
+        if self.value <= 0:
+            colour = DIM
         p.translate(18, 18)
         p.rotate(360 * self.phase / 3)
-        p.setBrush(colour)
+        p.setBrush(QColor(colour))
         p.drawEllipse(QPointF(0, 0), 3, 3)
         for i in range(3):
             blade = QPainterPath()
@@ -183,11 +187,12 @@ class Icon(QWidget):
 
     def _warning(self, p):
         lit = self.value and self.phase % 1 < 0.6
-        self._line(p, RED if self.value else DIM, 2.2)
+        colour = RED if self.value else DIM
+        self._line(p, colour, 2.2)
         if lit:
             p.setBrush(QColor(RED))
         p.drawPolygon(QPolygonF([QPointF(18, 5), QPointF(32, 30), QPointF(4, 30)]))
-        self._line(p, "#11161b" if lit else RED if self.value else DIM, 2.6)
+        self._line(p, "#11161b" if lit else colour, 2.6)
         p.drawLine(QPointF(18, 14), QPointF(18, 21))
         p.drawPoint(QPointF(18, 26))
 
@@ -205,13 +210,57 @@ class Icon(QWidget):
             p.drawLine(QPointF(18 + near * c, 18 + near * s), QPointF(18 + far * c, 18 + far * s))
 
 
+class Graph(QWidget):
+    """A line of (seconds ago, value) points, newest at the right. The scale starts at zero."""
+
+    def __init__(self, span):
+        super().__init__()
+        self.span, self.points, self.top = span, [], 30
+        self.zoom(1)
+
+    def zoom(self, z):
+        self.z = z
+        self.setFixedHeight(int(54 * z))
+
+    def set(self, points):
+        self.points = list(points)
+        highest = max((value for _, value in self.points), default=0)
+        self.top = max(30, 30 * math.ceil(highest / 30))
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.scale(self.z, self.z)
+        left, width, height = 26, self.width() / self.z - 28, self.height() / self.z - 12
+        font = p.font()
+        font.setPixelSize(10)
+        p.setFont(font)
+        for part in (0, 0.5, 1):
+            y = 6 + height * (1 - part)
+            p.setPen(QPen(QColor(TRACK), 1))
+            p.drawLine(QPointF(left, y), QPointF(left + width, y))
+            p.setPen(QColor(DIM))
+            p.drawText(QRectF(0, y - 6, left - 5, 12), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                       f"{self.top * part:.0f}")
+        p.setPen(QPen(QColor(TEAL), 1.6))
+        dots = [(ago, QPointF(left + width * (1 - ago / self.span), 6 + height * (1 - value / self.top)))
+                for ago, value in self.points if ago <= self.span]
+        for (ago, dot), (next_ago, next_dot) in zip(dots, dots[1:], strict=False):
+            if ago - next_ago < 5:      # a longer gap is a loading screen or lost data
+                p.drawLine(dot, next_dot)
+
+
 class Shields(QWidget):
     """A ship seen from above with its shield faces: 1 bubble, 2 front/back, or 4 quadrants."""
 
-    def __init__(self, size=76):
+    def __init__(self):
         super().__init__()
         self.faces, self.flash, self.phase = [], [], 0.0
-        self.setFixedSize(size, size)
+        self.zoom(1)
+
+    def zoom(self, z):
+        self.setFixedSize(int(76 * z), int(76 * z))
 
     def set(self, faces):
         faces = list(faces)
@@ -246,11 +295,12 @@ class Shields(QWidget):
             start = int((centre - span / 2) * 16)
             p.setPen(QPen(QColor(TRACK), 5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
             p.drawArc(box, start, span * 16)
-            colour = QColor(RED if level <= 0.2 else AMBER if level <= 0.5 else TEAL)
+            colour = QColor(level_colour(level))
             if level <= 0.2:
-                colour.setAlphaF(0.6 + 0.4 * math.sin(TURN * self.phase))
+                colour.setAlphaF(0.75 + 0.25 * math.sin(TURN * self.phase))     # never too dim to see
             if flash:
                 colour = QColor("#ffffff") if flash > 0.5 else colour.lighter(150)
             p.setPen(QPen(colour, 5 + 3 * flash, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
-            filled = span * level       # shrinks toward the middle of its side
+            # shrinks toward the middle of its side; once down, the whole side pulses red
+            filled = span * level if level > 0.01 else span
             p.drawArc(box, int((centre - filled / 2) * 16), int(filled * 16))

@@ -35,10 +35,13 @@ class Ledger:
         self.current_path = self.dir / "current.json"
         self.history_path = self.dir / "sessions.jsonl"
         self.imported_path = self.dir / "logs-imported.json"    # present once that is settled
-        self.client = self.verse = 0.0
+        self.arena_path = self.dir / "arena.json"       # apart, as the old tracker would drop it
+        self.client = self.verse = self.arena = 0.0
+        self.needs_arena = True     # until the old logs' Arena Commander time is in the total
         self.session = None
         self._past = None       # cached summary of finished sessions
         self._load_totals()
+        self._load_arena()
         self._recover()
 
     # totals
@@ -58,6 +61,13 @@ class Ledger:
             # unreadable: keep the bytes for hand repair before anything overwrites them
             shutil.copy2(self.totals_path, self.dir / f"sc_playtime.unreadable-{int(self.now())}.json")
 
+    def _load_arena(self):
+        try:
+            data = json.loads(self.arena_path.read_text())
+            self.arena, self.needs_arena = float(data["arena_seconds"]), not data["logs_read"]
+        except (OSError, ValueError, TypeError, KeyError):
+            pass        # not there yet, or damaged: the logs fill it again
+
     def _recover(self):
         try:
             session = json.loads(self.current_path.read_text())
@@ -69,15 +79,18 @@ class Ledger:
             self.finish()
 
     # recording
-    def add(self, seconds, in_verse, place="", ship=""):
+    def add(self, seconds, in_verse, place="", ship="", in_arena=False):
         if self.session is None:
             self.session = {"start": self.now(), "end": self.now(), "client": 0.0, "verse": 0.0,
-                            "deaths": 0, "uec_start": 0, "uec_end": 0,
+                            "arena": 0.0, "deaths": 0, "uec_start": 0, "uec_end": 0,
                             "places": {}, "ships": {}, "trail": []}
         s = self.session
         s["end"] = self.now()
         s["client"] += seconds
         self.client += seconds
+        if in_arena:
+            s["arena"] = s.get("arena", 0.0) + seconds
+            self.arena += seconds
         if in_verse:
             s["verse"] += seconds
             self.verse += seconds
@@ -111,6 +124,7 @@ class Ledger:
     def save(self):
         write_json(self.totals_path, {"client_seconds": int(self.client),
                                       "verse_seconds": int(self.verse)})
+        write_json(self.arena_path, {"arena_seconds": int(self.arena), "logs_read": not self.needs_arena})
         if self.session:
             write_json(self.current_path, self.session)
 
@@ -149,11 +163,23 @@ class Ledger:
         self.save()
         return len(new)
 
+    def import_arena(self, sessions):
+        """Once: add the Arena Commander time found in old game logs, also for sessions known without it."""
+        if not sessions or not self.needs_arena:
+            return
+        counted = [s for s in self.history() + ([self.session] if self.session else []) if "arena" in s]
+        self.arena += sum(s["arena"] for s in sessions
+                          if not any(s["start"] < k["end"] and k["start"] < s["end"] for k in counted))
+        self.needs_arena = False
+        self.save()
+
     def reset(self):
         """Zero the totals, keeping a dated copy. Session history is untouched."""
         self.save()
-        shutil.copy2(self.totals_path, self.dir / f"sc_playtime.before-reset-{int(self.now())}.json")
-        self.client = self.verse = 0.0
+        for path, name in ((self.totals_path, "sc_playtime"), (self.arena_path, "arena")):
+            shutil.copy2(path, self.dir / f"{name}.before-reset-{int(self.now())}.json")
+        self.client = self.verse = self.arena = 0.0
+        self.needs_arena = False
         self.save()
         if self.needs_import:   # a reset means zero, so old logs must not refill it
             write_json(self.imported_path, {"at": int(self.now()), "sessions": 0})
@@ -210,7 +236,8 @@ def report(ledger):
     out = ["=== Star Citizen playtime ===", time.strftime("Generated %Y-%m-%d %H:%M:%S"), "",
            f"Total client time : {hms(ledger.client)} ({int(ledger.client)} seconds)",
            f"Total verse time  : {hms(ledger.verse)} ({int(ledger.verse)} seconds)",
-           f"Menu/queue time   : {hms(ledger.client - ledger.verse)}",
+           f"Arena Commander   : {hms(ledger.arena)} ({int(ledger.arena)} seconds)",
+           f"Menu/queue time   : {hms(ledger.client - ledger.verse - ledger.arena)}",
            f"In the verse      : {share:.1f}%"]
     for title, key in (("Places", "places"), ("Ships", "ships")):
         sums = {}
