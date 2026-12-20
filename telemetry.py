@@ -80,9 +80,17 @@ def clean_passphrase(text):
     return text
 
 
+def changed_at(path):
+    """When a file last changed, or 0 if it has gone since it was listed."""
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def profile_passphrase(live):
     files = list(Path(live).glob("[uU][sS][eE][rR]/[cC]lient/*/[pP]rofiles/[dD]efault/attributes.xml"))
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    files.sort(key=changed_at, reverse=True)
     for path in files:
         try:
             for attr in ET.parse(path).iter("Attr"):

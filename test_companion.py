@@ -255,6 +255,10 @@ class LocalFileTests(Temp):
         (folder / "attributes.xml").write_text(
             '<Attributes><Attr name="GameTelemetryPassphrase" value="a&amp;b"/></Attributes>')
         self.assertEqual(tel.profile_passphrase(self.dir), "a&b")
+        gone = folder / "deleted.xml"   # listed, then removed before it could be read
+        self.assertEqual(tel.changed_at(gone), 0.0)
+        with mock.patch.object(tel.Path, "glob", return_value=[gone, folder / "attributes.xml"]):
+            self.assertEqual(tel.profile_passphrase(self.dir), "a&b")
 
     def test_saved_passphrase_is_private(self):
         self.assertFalse(tel.save_passphrase("é", self.dir))
@@ -681,6 +685,31 @@ class WindowTests(unittest.TestCase):
         show("no-passphrase", None, tel.NO_PASS)
         self.assertFalse(window.enter_pass.isHidden())
         window.close()
+        folder = window.temp_dir
+        self.assertTrue(folder.is_dir())
+        companion.remove_demo_folder(window)
+        self.assertFalse(folder.exists())
+
+    def test_only_a_demo_folder_is_removed(self):
+        import companion
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "sc-companion"
+            real.mkdir()
+            window = mock.Mock(temp_dir=real)
+            companion.remove_demo_folder(window)
+            self.assertTrue(real.is_dir())
+            companion.remove_demo_folder(mock.Mock(temp_dir=None))
+
+    def test_pixel_sizes_scale(self):
+        import re
+
+        import companion
+        sheets = [companion.STYLE, companion.CLEAR_STYLE, companion.FLOAT_STYLE,
+                  "px 7px 1.5px end 12", "", "3px", "a px b 40pxpx"]
+        for sheet in sheets:
+            for z in (0.75, 1, 1.25, 1.5, 2):
+                old = re.sub(r"(\d+)px", lambda m, z=z: f"{int(int(m[1]) * z)}px", sheet)
+                self.assertEqual(companion.scale_px(sheet, z), old)
 
 
 if __name__ == "__main__":

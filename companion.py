@@ -8,7 +8,7 @@ Unofficial fan tool; not endorsed or supported by RSI or Cloud Imperium Games.
 """
 import argparse
 import os
-import re
+import shutil
 import signal
 import sys
 import tempfile
@@ -101,6 +101,16 @@ def clock(seconds):
 
 def short_place(chain):
     return chain.split(" › ")[-1]
+
+
+def scale_px(style, z):
+    """Multiply every pixel size in a style sheet by z ("10px" at 1.5 becomes "15px")."""
+    pieces = style.split("px")
+    for i, piece in enumerate(pieces[:-1]):
+        before = piece.rstrip("0123456789")
+        if before != piece:
+            pieces[i] = before + str(int(int(piece[len(before):]) * z))
+    return "px".join(pieces)
 
 
 def velocity(v):
@@ -260,6 +270,8 @@ def put(label, text, colour=None):
 
 
 class Window(QWidget):
+    temp_dir = None     # the --demo window's own folder, removed when it closes
+
     def __init__(self, watcher, ledger, settings, demo=False):
         super().__init__(objectName="root")
         self.watcher, self.ledger, self.settings, self.demo = watcher, ledger, settings, demo
@@ -599,8 +611,7 @@ class Window(QWidget):
         chain = " › ".join(view.places) if usable and in_verse else ""
 
         self._check_old_logs()
-        if chain and chain != self.place:
-            self.place, self.place_since = chain, now
+        self._note_place(chain, now)
         live = view if running and usable else None
         if running:
             self._count(live, elapsed, now, in_verse, in_arena, chain)
@@ -615,6 +626,10 @@ class Window(QWidget):
         self._float_if_over_game()
         QTimer.singleShot(0, self._fit)     # once the cards shown or hidden above have settled
         self._auto_close(running or w.launcher_running, now)
+
+    def _note_place(self, chain, now):
+        if chain and chain != self.place:
+            self.place, self.place_since = chain, now
 
     def _float_if_over_game(self):
         over_game = (self.pin.isChecked() and self.overlay.isChecked()
@@ -1121,7 +1136,7 @@ class Window(QWidget):
     def _restyle(self):
         style = STYLE + (CLEAR_STYLE if self._clear() else "") + (FLOAT_STYLE if self.floating else "")
         style = style.replace("SOLID", str(self.solid.value()))
-        self.setStyleSheet(re.sub(r"(\d+)px", lambda m: f"{int(int(m[1]) * self.z)}px", style))
+        self.setStyleSheet(scale_px(style, self.z))
 
     def _solid(self, value):
         self.settings.setValue("solid", value)
@@ -1306,7 +1321,18 @@ def make_window(demo=False):
         share, watcher = SHARE, tel.Watcher()
         settings = QSettings(str(tel.CONFIG_DIR / "window.ini"), QSettings.Format.IniFormat)
     watcher.start()
-    return Window(watcher, Ledger(share), settings, demo)
+    window = Window(watcher, Ledger(share), settings, demo)
+    window.temp_dir = share if demo else None
+    return window
+
+
+def remove_demo_folder(window):
+    """Delete the temporary folder a --demo window used, once it has closed. Never a real one."""
+    folder = window.temp_dir
+    if folder is None or not folder.name.startswith("sc-companion-demo-"):
+        return
+    window.settings.sync()      # nothing left to write after this
+    shutil.rmtree(folder, ignore_errors=True)
 
 
 def ask_running(wanted):
@@ -1340,9 +1366,9 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: window.close())   # so a logout still saves
     window.show()
-    if args.self_test:
-        sys.exit(self_test(app, window))
-    sys.exit(app.exec())
+    code = self_test(app, window) if args.self_test else app.exec()
+    remove_demo_folder(window)
+    sys.exit(code)
 
 
 def self_test(app, window):
