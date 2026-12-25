@@ -278,6 +278,9 @@ class View:
     powered: bool | None = None         # None: the game didn't say
     speed: float | None = None
     altitude: float | None = None
+    boost: float | None = None          # 0..1 left; None without the figure, or without power
+    boosting: bool = False
+    boost_locked: bool = False          # ran out; the game refuses boost until it has refilled
     fuel: dict = field(default_factory=dict)        # name -> 0..1
     ship_notes: list = field(default_factory=list)
     qt_state: str = ""
@@ -382,6 +385,9 @@ def _add_flight(v, flight):
     v.speed = i.speed
     if i.HasField("altitude") and abs(i.altitude) < 1e30:   # old builds send FLT_MAX in space
         v.altitude = i.altitude
+    if i.HasField("boost"):
+        # boost.output isn't the throttle: it stays put unless boosting (live test, 2026-12-24)
+        v.boost, v.boosting, v.boost_locked = i.boost.reserves, i.boost.engaged, i.boost.critical
     v.fuel["Hydrogen"] = i.hydrogen_fuel
     if i.HasField("quantum_fuel"):
         v.fuel["Quantum"] = i.quantum_fuel
@@ -396,6 +402,7 @@ def _add_power(v, power):
     """Last of the ship's figures, as it drops the ones that mean nothing without power."""
     v.powered = power.powerplants
     if not v.powered:       # the gauges read zero then, which looks like empty tanks
+        v.boost = None
         v.fuel = {name: level for name, level in v.fuel.items() if name == "Hull"}
         v.ship_notes = ["Powered off"] + [n for n in v.ship_notes if n in ("Landed", "Gear down")]
     elif not power.shield_generators and v.fuel.pop("Shields", None) is not None:

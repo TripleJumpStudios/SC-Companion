@@ -6,8 +6,8 @@ local gravity, the mug sways as you get drunker.
 import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPolygonF
-from PySide6.QtWidgets import QWidget
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtWidgets import QSizePolicy, QWidget
 
 TEAL, AMBER, RED, GREEN, DIM = "#5cc8d6", "#e0a84a", "#e5645a", "#6fc28b", "#8593a0"
 BLUE, TRACK = "#6fa8ff", "#2a343e"
@@ -196,6 +196,37 @@ class Icon(QWidget):
         p.drawLine(QPointF(18, 14), QPointF(18, 21))
         p.drawPoint(QPointF(18, 26))
 
+    def _decoy(self, p):
+        """A flare: a bright core throwing sparks. Grey once there are none left."""
+        colour = AMBER if self.value else DIM
+        self._line(p, colour, 2.6)
+        for i in range(8):
+            c, s = math.cos(TURN * i / 8), math.sin(TURN * i / 8)
+            far = 14 if i % 2 else 10
+            p.drawLine(QPointF(18 + 7.5 * c, 18 + 7.5 * s), QPointF(18 + far * c, 18 + far * s))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(colour))
+        p.drawEllipse(QPointF(18, 18), 4, 4)
+
+    def _noise(self, p):
+        """Chaff: a loose cloud of strips."""
+        self._line(p, TEAL if self.value else DIM, 2.8)
+        for x, y, angle in ((9, 10, 30), (19, 7, 100), (28, 12, 160), (13, 19, 120), (23, 20, 45),
+                            (8, 27, 170), (18, 29, 60), (28, 28, 110)):
+            c, s = 3 * math.cos(math.radians(angle)), 3 * math.sin(math.radians(angle))
+            p.drawLine(QPointF(x - c, y - s), QPointF(x + c, y + s))
+
+    def _missile(self, p):
+        p.translate(18, 18)
+        p.rotate(45)
+        body = QPainterPath(QPointF(0, -16))
+        body.cubicTo(3.5, -12, 3.5, -9, 3.5, -6)
+        for x, y in ((3.5, 6), (8, 12), (8, 15), (-8, 15), (-8, 12), (-3.5, 6), (-3.5, -6)):
+            body.lineTo(x, y)
+        body.cubicTo(-3.5, -9, -3.5, -12, 0, -16)
+        p.setBrush(QColor(TEAL))
+        p.drawPath(body)
+
     def _warp(self, p):
         """Streaks flying outward; value 0..1 is how far the drive has spooled."""
         for i in range(14):
@@ -304,3 +335,149 @@ class Shields(QWidget):
             # shrinks toward the middle of its side; once down, the whole side pulses red
             filled = span * level if level > 0.01 else span
             p.drawArc(box, int((centre - filled / 2) * 16), int(filled * 16))
+
+
+class Boost(QWidget):
+    """Boost left, on an arc that fills clockwise from the bottom left. The gap at the bottom holds the name."""
+
+    START, SPAN = 225, 270      # degrees, anticlockwise from the right
+
+    def __init__(self):
+        super().__init__()
+        self.boost = self.shown = 0.0       # as last sent, and as drawn on the way there
+        self.boosting = self.locked = False
+        self.phase = 0.0
+        self.zoom(1)
+
+    def zoom(self, z):
+        self.setFixedSize(int(76 * z), int(76 * z))
+
+    def set(self, boost, boosting=False, locked=False, glide=False):
+        """With `glide`, advance() moves the arc there; the figure comes only four times a second."""
+        self.boost, self.boosting, self.locked = max(0.0, min(1.0, boost)), boosting, locked
+        if not glide:
+            self.shown = self.boost
+        self.update()
+
+    def advance(self, dt):
+        gap = self.boost - self.shown
+        if self.locked or gap:
+            self.shown = self.boost if abs(gap) < 0.002 else self.shown + gap * min(1.0, 8 * dt)
+            self.phase += dt * 1.5
+            self.update()
+
+    def _arc(self, p, width, colour, level=1.0):
+        p.setPen(QPen(QColor(colour), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+        p.drawArc(QRectF(6, 6, 64, 64), self.START * 16, int(-self.SPAN * level * 16))
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.scale(self.width() / 76, self.height() / 76)
+        self._arc(p, 5, TRACK)
+        colour = QColor(RED if self.locked else level_colour(self.shown))
+        if self.locked:         # the whole arc pulses until boost works again
+            pulse = QColor(RED)
+            pulse.setAlphaF(0.6 + 0.15 * math.sin(TURN * self.phase))      # never too dim to see
+            self._arc(p, 5, pulse)
+        elif self.boosting:
+            colour = colour.lighter(130)
+        self._arc(p, 7 if self.boosting else 5, colour, self.shown)
+        font = p.font()
+        font.setPixelSize(16)
+        font.setWeight(QFont.Weight.DemiBold)
+        p.setFont(font)
+        p.setPen(QColor(RED if self.locked else "#dde5ec"))
+        p.drawText(QRectF(12, 26, 52, 24), Qt.AlignmentFlag.AlignCenter, f"{self.shown * 100:.0f}%")
+        font.setPixelSize(11)
+        font.setWeight(QFont.Weight.Normal)
+        p.setFont(font)
+        p.setPen(QColor(DIM))
+        p.drawText(QRectF(12, 60, 52, 14), Qt.AlignmentFlag.AlignCenter, "Boost")
+
+
+class Guns(QWidget):
+    """A row for each kind of gun: its name, and a dot for each one.
+
+    Filled is ready, a yellow ring is not ready, a grey ring has no power. While other weapons are
+    selected (`idle`) they are all grey, because then not being ready is no fault.
+    """
+
+    ROW, DOTS, KINDS = 18, 6, 5     # row height; most dots and rows before it counts instead
+
+    def __init__(self):
+        super().__init__()
+        self.rows, self.more, self.idle = [], 0, False
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.zoom(1)
+
+    def zoom(self, z):
+        self.z = z
+        self.setFixedHeight(int(self.ROW * z * (len(self.rows) + bool(self.more))))
+
+    def set(self, guns, idle=False):
+        """`guns` is a list of (name, ready, powered), in the ship's own order."""
+        kinds = {}
+        for name, ready, powered in guns:
+            if ready:
+                state = "ready"
+            else:
+                state = "waiting" if powered else "off"
+            kinds.setdefault(name, []).append(state)
+        rows = list(kinds.items())
+        shown = rows if len(rows) <= self.KINDS else rows[:self.KINDS - 1]
+        more = sum(len(states) for _, states in rows[len(shown):])
+        if (shown, more, idle) != (self.rows, self.more, self.idle):
+            self.rows, self.more, self.idle = shown, more, idle
+            self.zoom(self.z)
+            self.update()
+
+    def _dots(self, p, states, right, middle):
+        """Draw one kind's dots up to `right`; returns where they start."""
+        x = right - 4
+        for state in reversed(states):
+            colour = {"ready": TEAL, "waiting": AMBER}.get(state, DIM)
+            filled = state == "ready" and not self.idle
+            p.setPen(QPen(QColor(DIM if self.idle else colour), 1.5))
+            p.setBrush(QColor(colour) if filled else Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(x, middle), 3.2, 3.2)
+            x -= 11
+        return x + 4
+
+    def _words(self, p, text, colour, right, middle):
+        width = p.fontMetrics().horizontalAdvance(text) + 2
+        p.setPen(QColor(colour))
+        p.drawText(QRectF(right - width, middle - 9, width, 18),
+                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, text)
+        return right - width
+
+    def _state(self, p, states, right, middle):
+        """Draw how one kind is doing, as dots or words, up to `right`; returns where it starts."""
+        total, ready = len(states), states.count("ready")
+        if states.count("off") == total and not self.idle:
+            return self._words(p, "no power", DIM, right, middle)
+        if total <= self.DOTS:
+            return self._dots(p, states, right, middle)
+        if self.idle:
+            return self._words(p, f"×{total}", DIM, right, middle)
+        return self._words(p, f"{ready}/{total}", TEAL if ready == total else AMBER, right, middle)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.scale(self.z, self.z)
+        font = p.font()
+        font.setPixelSize(13)
+        p.setFont(font)
+        right, left_middle = self.width() / self.z, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        for i, (name, states) in enumerate(self.rows):
+            middle = self.ROW * (i + 0.5)
+            edge = self._state(p, states, right, middle)
+            off = states.count("off") == len(states)
+            p.setPen(QColor(DIM if self.idle or off else "#dde5ec"))
+            room = max(0, int(edge - 8))
+            p.drawText(QRectF(0, middle - 9, room, 18), left_middle,
+                       p.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, room))
+        if self.more:
+            p.setPen(QColor(DIM))
+            p.drawText(QRectF(0, self.ROW * len(self.rows), right, 18), left_middle, f"and {self.more} more")

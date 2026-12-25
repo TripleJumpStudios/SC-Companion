@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QGridLayout, Q
 import focus
 import history
 import telemetry as tel
-from icons import AMBER, DIM, GREEN, RED, TEAL, Graph, Icon, Shields, app_image, level_colour
+from icons import AMBER, DIM, GREEN, RED, TEAL, Boost, Graph, Guns, Icon, Shields, app_image, level_colour
 from places import LOCK_DIR, SHARE, WINDOWS
 from playtime import Ledger, hm, hms, report
 
@@ -235,12 +235,22 @@ class Bar(QWidget):
 
 
 class Card(QFrame):
-    def __init__(self, title):
+    def __init__(self, title, picture=None):
+        """With a picture, that goes at the top right and the title and labels left of it."""
         super().__init__(objectName="card")
         self.box = QVBoxLayout(self)
         self.box.setContentsMargins(12, 9, 12, 11)
         self.box.setSpacing(4)
-        self.box.addWidget(QLabel(title, objectName="title"))
+        self.words = self.box           # where the title and the labels go
+        if picture:
+            row, self.words = QHBoxLayout(), QVBoxLayout()
+            self.words.setSpacing(4)
+            row.addLayout(self.words, 1)
+            row.addWidget(picture, 0, Qt.AlignmentFlag.AlignTop)
+            self.box.addLayout(row)
+        self.words.addWidget(QLabel(title, objectName="title"))
+        if picture:
+            self.words.addStretch(1)    # stays last: labels go in above it
         self.bars = {}
 
     def label(self, name=None):
@@ -248,7 +258,10 @@ class Card(QFrame):
         widget.setWordWrap(True)
         widget.setMinimumWidth(1)       # a long unbroken name must not push the cards out of the window
         widget.setTextFormat(Qt.TextFormat.PlainText)   # game text is never treated as markup
-        self.box.addWidget(widget)
+        if self.words is self.box:
+            self.box.addWidget(widget)
+        else:
+            self.words.insertWidget(self.words.count() - 1, widget)
         return widget
 
     def set_bars(self, values):
@@ -281,6 +294,7 @@ class Window(QWidget):
         self.deaths_seen, self.downs_seen = watcher.deaths, watcher.downs
         self.jump_from = None       # distance left when the current quantum jump was first seen
         self.danger_until = 0.0
+        self.boost_ship = ""        # the last ship seen with boost in reserve
         self.order = None           # the live page's current card order
         self.floating = False       # over the game: no frame, no buttons, see-through
         self.normal_geometry = self.anchor = None
@@ -445,23 +459,40 @@ class Window(QWidget):
         words = QVBoxLayout(side)
         words.setContentsMargins(0, 0, 0, 0)
         self.f_shields, self.f_icon = Shields(), Icon("warning", 30)
-        self.f_alert, self.f_stores, self.f_guns = (
-            QLabel(objectName="mid"), QLabel(), QLabel(objectName="dim"))
+        self.f_alert = QLabel(objectName="mid")
         alert = QHBoxLayout()
         alert.addWidget(self.f_icon)
         alert.addWidget(self.f_alert, 1)
         words.addLayout(alert)
-        for label in (self.f_stores, self.f_guns):
-            label.setWordWrap(True)
-            label.setMinimumWidth(1)
-            label.setTextFormat(Qt.TextFormat.PlainText)
-            words.addWidget(label)
+        self.f_missiles, missiles = QWidget(), QHBoxLayout()
+        self.f_missiles.setLayout(missiles)
+        missiles.setContentsMargins(0, 0, 0, 0)
+        missiles.addWidget(Icon("missile", 18))
+        missiles.addWidget(QLabel("Missile mode", objectName="mid"), 1)
+        self.f_missiles.setToolTip("The game doesn't send which missiles you carry, how many, or their lock.")
+        words.addWidget(self.f_missiles)
+        stores = QHBoxLayout()
+        self.f_stores = {}
+        for kind, name in (("decoy", "decoys"), ("noise", "noise")):
+            icon, label = Icon(kind, 18), QLabel()
+            stores.addWidget(icon)
+            stores.addWidget(label)
+            stores.addSpacing(8)
+            self.f_stores[kind] = (icon, label, name)
+        stores.addStretch(1)
+        words.addLayout(stores)
+        self.f_guns = Guns()
+        self.f_guns.setToolTip("Filled: ready. Yellow ring: not ready. Grey ring: no power, or other weapons selected.")
+        words.addWidget(self.f_guns)
+        words.addStretch(1)
         row.addWidget(self.f_shields, 0, Qt.AlignmentFlag.AlignTop)
         row.addSpacing(6)
         row.addWidget(side, 1)
         self.combat.box.addLayout(row)
 
-        self.ship = Card("Ship")
+        self.s_boost = Boost()
+        self.s_boost.setToolTip("Boost left. Pulses red while boost is locked out.")
+        self.ship = Card("Ship", self.s_boost)
         self.s_name, self.s_info = self.ship.label("mid"), self.ship.label("dim")
 
         self.you = Card("You")
@@ -519,7 +550,7 @@ class Window(QWidget):
         for card in self.now_cards + self.log_cards + self.perf_cards + self.option_cards:
             cards.addWidget(card)
         cards.addStretch(1)
-        self.moving_parts = [self.t_icon, self.f_icon, self.f_shields] + [
+        self.moving_parts = [self.t_icon, self.f_icon, self.f_shields, self.s_boost] + [
             tile.icon for tile in self.tiles.values()]
 
         times = Card("Playtime")        # outside the scroll area, so it is always visible
@@ -919,18 +950,16 @@ class Window(QWidget):
                 self.tile_grid.removeWidget(self.tiles[key])
                 self.tile_grid.addWidget(self.tiles[key], i // 4, i % 4)
 
-    def _show_guns(self, weapons):
-        """One line when every gun is ready; otherwise the ones that aren't."""
-        ready = sum(1 for _, is_ready, _ in weapons if is_ready)
-        lines = [f"{ready} of {len(weapons)} guns ready" if ready < len(weapons) else "All guns ready"]
-        waiting = {}
-        for name, is_ready, powered in weapons:
-            if not is_ready:
-                key = (name, "not ready" if powered else "no power")
-                waiting[key] = waiting.get(key, 0) + 1
-        lines += [f"{name}{f' ×{count}' if count > 1 else ''}: {state}"
-                  for (name, state), count in list(waiting.items())[:4]]
-        put(self.f_guns, "\n".join(lines) if weapons else "")
+    def _show_weapons(self, v):
+        for kind, left in (("decoy", v.decoys), ("noise", v.noise)):
+            icon, label, name = self.f_stores[kind]
+            icon.set(left or 0)
+            icon.setVisible(left is not None)
+            put(label, f"{left} {name}" if left is not None else "", RED if left == 0 else None)
+        missiles = v.operator == "Missile"
+        self.f_missiles.setVisible(missiles)
+        self.f_guns.set(v.weapons, idle=missiles)
+        self.f_guns.setVisible(bool(v.weapons))
 
     def _show_game(self, v, contract, now):
         """The live page. `v` is None below when you aren't in the game."""
@@ -993,10 +1022,7 @@ class Window(QWidget):
             self.f_icon.setVisible(bool(alert))
             self.f_shields.set(v.shields)
             self.f_shields.setVisible(bool(v.shields))
-            stores = [f"{n} {what}" for n, what in ((v.decoys, "decoys"), (v.noise, "noise")) if n is not None]
-            put(self.f_stores, " · ".join(stores),
-                RED if 0 in (v.decoys, v.noise) else None)
-            self._show_guns(v.weapons)
+            self._show_weapons(v)
 
     def _show_ship(self, v):
         aboard = v is not None and bool(v.ship)
@@ -1010,6 +1036,18 @@ class Window(QWidget):
                 bits.append(f"{distance(v.altitude)} altitude")
             put(self.s_info, " · ".join(bits))
             self.ship.set_bars(v.fuel)
+        self._show_boost(v)
+
+    def _show_boost(self, v):
+        if v is not None and v.boost:
+            self.boost_ship = v.ship
+        # a vehicle that never had any probably has no boost at all
+        useful = (v is not None and v.boost is not None and bool(v.ship) and v.ship == self.boost_ship
+                  and not v.landed and v.qt_state != "Traveling")
+        if useful:
+            glide = self.motion.isChecked() and self.s_boost.isVisible()
+            self.s_boost.set(v.boost, v.boosting, v.boost_locked, glide)
+        self.s_boost.setVisible(useful)
 
     def _show_you(self, v, moment):
         self.you.setVisible(v is not None)
@@ -1155,7 +1193,7 @@ class Window(QWidget):
         self.z = z
         self.setMinimumWidth(int(NARROWEST * z))
         self._restyle()
-        for kind in (Icon, Shields, Graph, Bar):
+        for kind in (Icon, Shields, Boost, Guns, Graph, Bar):
             for part in self.findChildren(kind):
                 part.zoom(z)
 

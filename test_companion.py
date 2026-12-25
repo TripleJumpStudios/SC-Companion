@@ -1,5 +1,6 @@
 """Run: python3 -m unittest -v   (no game, no display, no real files)"""
 import json
+import math
 import os
 import stat
 import tempfile
@@ -387,6 +388,18 @@ class StreamTests(Temp):
         self.assertFalse(tel.view_of(mock_game.scene(3)).in_verse)
         self.assertEqual(tel.view_of(mock_game.api_pb2.TelemetryStreamResponse()).state, "")
 
+    def test_boost(self):
+        frame = mock_game.scene(4)
+        boost = frame.vehicle.state.flight.instruments.boost
+        boost.engaged, boost.reserves, boost.critical = True, 0.5, False
+        v = tel.view_of(frame)
+        self.assertEqual((v.boost, v.boosting, v.boost_locked), (0.5, True, False))
+        frame.vehicle.state.power.powerplants = False       # reads zero then, which isn't "used up"
+        self.assertIsNone(tel.view_of(frame).boost)
+        frame.vehicle.state.power.powerplants = True
+        frame.vehicle.state.flight.instruments.ClearField("boost")
+        self.assertIsNone(tel.view_of(frame).boost)
+
 
 class PerformanceTests(unittest.TestCase):
     def test_figures_reach_the_view(self):
@@ -477,7 +490,7 @@ class WindowTests(unittest.TestCase):
         parked.vehicle.state.annunciators.misl = 5      # attacked while parked
         show("ambush", parked)
         self.assertEqual(order()[0], window.combat)
-        self.assertIn("Ballistic Gatling S3 ×3: no power", window.f_guns.text())
+        self.assertEqual(window.f_guns.rows, [("Ballistic Gatling S3", ["off"] * 3)])
         self.assertLessEqual(window.scroll.widget().width(), window.scroll.viewport().width())
         window.danger_until = 0
         show("moon", mock_game.scene(2))
@@ -491,9 +504,36 @@ class WindowTests(unittest.TestCase):
         w._peak_g = 6.4
         show("fight", mock_game.scene(4))
         self.assertEqual(window.f_alert.text(), "Missile incoming")
-        self.assertIn("24 decoys", window.f_stores.text())
-        self.assertEqual(window.f_guns.text(), "2 of 3 guns ready\nTarantula GT-870: not ready")
+        self.assertEqual([label.text() for _, label, _ in window.f_stores.values()], ["24 decoys", "6 noise"])
+        self.assertEqual(window.f_guns.rows, [("CF-337 Panther Repeater", ["ready"] * 2),
+                                              ("Tarantula GT-870", ["waiting"])])
+        self.assertTrue(window.f_missiles.isHidden())
         self.assertEqual(order()[:2], [window.combat, window.ship])
+
+        def dot(row, back):
+            """The colour in the middle of a gun's dot, counted from the right."""
+            z, guns = window.z, window.f_guns
+            place = guns.mapTo(window, guns.rect().topRight())
+            return window.grab().toImage().pixelColor(int(place.x() + 1 - (4 + 11 * back) * z),
+                                                      int(place.y() + (18 * row + 9) * z))
+        self.assertGreater(dot(0, 0).blue(), 150)       # ready is filled
+        self.assertGreater(dot(0, 1).blue(), 150)
+        self.assertLess(dot(1, 0).red(), 100)           # not ready is a ring
+        show("missiles", mock_game.missile_mode(mock_game.scene(4)))
+        self.assertTrue(window.f_missiles.isVisible() and window.f_guns.idle)
+        self.assertLess(dot(0, 0).blue(), 100)
+        many = mock_game.scene(4)
+        many.weapons.countermeasures[0].amount = 0
+        del many.weapons.weapons[:]
+        for i, count in enumerate((8, 2, 1, 1, 1, 3)):
+            for n in range(count):
+                many.weapons.weapons.add(name=f"Gun {i} with quite a long name to fit", is_powered=i != 1,
+                                         ready_to_fire=i != 1 and n != 3)
+        show("many-guns", many)
+        self.assertEqual((len(window.f_guns.rows), window.f_guns.more), (4, 4))
+        self.assertEqual(window.f_guns.height(), int(5 * 18 * window.z))
+        self.assertIn(companion.RED, window.f_stores["decoy"][1].styleSheet())
+        self.assertLessEqual(window.scroll.widget().width(), window.scroll.viewport().width())
         calm = mock_game.scene(4)
         calm.vehicle.state.annunciators.Clear()
         show("calm", calm)
@@ -505,7 +545,8 @@ class WindowTests(unittest.TestCase):
         calm.actor.state.location.armistice_zone = True
         show("calm", calm)
         self.assertTrue(window.combat.isHidden())
-        for kind in ("heart", "mug", "thermometer", "radiation", "gravity", "pressure", "warning", "warp"):
+        for kind in ("heart", "mug", "thermometer", "radiation", "gravity", "pressure", "warning", "warp",
+                     "decoy", "noise", "missile"):
             for value in (0, 1, 3, 150, -80):       # every icon draws at any value
                 icon = companion.Icon(kind)
                 icon.set(value)
@@ -603,6 +644,48 @@ class WindowTests(unittest.TestCase):
             self.assertGreater(colour.red(), 1.5 * colour.blue(), name)     # the empty track is bluish
             if shots:
                 ring.save(f"{shots}/ring-{name}.png")
+        def colour_at(degrees, radius):
+            """Of the boost gauge, at an angle anticlockwise from the right."""
+            picture = window.s_boost.grab().toImage()
+            x, y = (38 + radius * math.cos(math.radians(degrees)), 38 - radius * math.sin(math.radians(degrees)))
+            return picture.pixelColor(int(x * picture.width() / 76), int(y * picture.height() / 76))
+
+        def fly(name, reserves, engaged=False, critical=False):
+            flown = mock_game.scene(4)
+            b = flown.vehicle.state.flight.instruments.boost
+            b.reserves, b.engaged, b.critical = reserves, engaged, critical
+            window.motion.setChecked(False)     # straight to the figure
+            show(name, flown)
+            return flown
+        fly("boost-full", 1)
+        self.assertTrue(window.s_boost.isVisible())
+        self.assertGreater(colour_at(-30, 32).blue(), 150)      # full reaches the far end
+        fly("boost-using", 0.6, engaged=True)
+        self.assertLess(colour_at(-30, 32).blue(), 100)
+        fly("boost-low", 0.35, engaged=True)
+        window.s_boost.phase = 0.75     # the dimmest moment of the pulse
+        fly("boost-locked", 0.12, critical=True)
+        self.assertGreater(colour_at(-30, 32).red(), 1.5 * colour_at(-30, 32).blue())   # all of it turns red
+        window.s_boost.set(0.5, glide=True)
+        window.s_boost.advance(0.05)
+        self.assertTrue(0.12 < window.s_boost.shown < 0.5)
+        for _ in range(60):
+            window.s_boost.advance(0.05)
+        self.assertEqual(window.s_boost.shown, 0.5)
+        long_name = fly("boost-empty", 0)
+        self.assertTrue(window.s_boost.isVisible())             # used up, by a ship that had some
+        long_name.vehicle.state.name = "Greycat Industrial " + "Longnamed" * 5
+        show("boost-none", long_name)
+        self.assertTrue(window.s_boost.isHidden())              # never had any
+        long_name.vehicle.state.flight.instruments.boost.reserves = 1
+        show("boost-long-name", long_name)
+        self.assertTrue(window.s_boost.isVisible())
+        self.assertLessEqual(window.scroll.widget().width(), window.scroll.viewport().width())
+        self.assertGreaterEqual(window.s_name.height(), window.s_name.heightForWidth(window.s_name.width()))
+        for step in (0, 1, 2, 3):                               # on foot, quantum travel, landed, menu
+            show("boost-hidden", mock_game.scene(step))
+            self.assertTrue(window.s_boost.isHidden(), step)
+        window.motion.setChecked(True)
         arena = mock_game.scene(4)              # as the real game sends Pirate Swarm
         arena.game.game_mode = "EA_PirateSwarm"
         del arena.actor.state.location.hierarchy[:]

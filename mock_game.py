@@ -27,6 +27,22 @@ def add_performance(d, step):
         d.shard_name = "Demo shard 070"
 
 
+def add_boost(boost, second):
+    """Five seconds of boost until it runs out, then locked out while it refills; repeats every 12."""
+    second %= 12
+    boost.engaged = second < 5
+    boost.reserves = 1 - second / 5 if boost.engaged else (second - 5) / 7
+    boost.critical = not boost.engaged and boost.reserves < 0.3
+
+
+def missile_mode(f):
+    """The guns stop being ready; the game sends nothing about the missiles themselves."""
+    f.actor.state.operator_mode = t.ACTOR_OPERATOR_MODE_MISSILE
+    for gun in f.weapons.weapons:
+        gun.ready_to_fire = False
+    return f
+
+
 def scene(step):
     """One demo frame: 0 station on foot, 1 quantum travel, 2 landed on a moon, 3 menu, 4 dogfight."""
     f = api_pb2.TelemetryStreamResponse()
@@ -69,6 +85,7 @@ def scene(step):
     ship.name = "Drake Cutlass Black"
     i = ship.flight.instruments
     i.hydrogen_fuel, i.quantum_fuel = 0.82, 0.44
+    i.boost.reserves = 1
     ship.shields.level, ship.health = 1.0, 0.93
     ship.master_mode.mode = t.VEHICLE_MASTER_MODE_NAVIGATION
     ship.shields.faces.extend([1, 1, 1, 1])
@@ -80,6 +97,7 @@ def scene(step):
     f.weapons.countermeasures.add(type=2, amount=6)
     if step == 4:
         i.speed, i.g_meter.current, i.g_meter.max = 412, 6.4, 7.1
+        add_boost(i.boost, time.time())
         ship.master_mode.mode = t.VEHICLE_MASTER_MODE_SCM
         s.operator_mode = t.ACTOR_OPERATOR_MODE_COMBAT
         del ship.shields.faces[:]
@@ -105,7 +123,9 @@ def serve(frames=None, passphrase=PASSPHRASE, interval=0.05):
     def demo():
         start = time.monotonic()
         while True:
-            yield scene((0, 1, 4, 2, 3)[int((time.monotonic() - start) / 12) % 5])
+            second = (time.monotonic() - start) % 60
+            frame = scene((0, 1, 4, 2, 3)[int(second / 12)])
+            yield missile_mode(frame) if 31 < second < 36 else frame    # the end of the dogfight
 
     def stream(_request, context):
         if dict(context.invocation_metadata()).get("authorization") != f"Bearer {passphrase}":

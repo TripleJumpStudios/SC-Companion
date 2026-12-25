@@ -5,8 +5,8 @@
 [![Coverage](https://github.com/TripleJumpStudios/SC-Companion/actions/workflows/coverage.yml/badge.svg)](https://github.com/TripleJumpStudios/SC-Companion/actions/workflows/coverage.yml)
 [![Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=TripleJumpStudios_SC-Companion&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=TripleJumpStudios_SC-Companion)
 
-A small side window for Star Citizen. It shows where you are, quantum travel, your ship, shields and
-weapons, vitals, your tracked contract and your playtime, with little animated icons. Arena Commander
+A small side window for Star Citizen. It shows where you are, quantum travel, your ship, boost, shields
+and weapons, vitals, your tracked contract and your playtime, with little animated icons. Arena Commander
 time is counted separately from time in the verse. A logbook keeps your records and your favourite ships
 and places, and a performance page shows your frame rate, the server's, your connection and video memory.
 
@@ -105,7 +105,8 @@ This project is developed with the help of AI. To keep it correct and safe:
 
 ## Limits
 
-- It shows only what the game sends. There are no map coordinates, other players, kills or cargo.
+- It shows only what the game sends. There are no map coordinates, other players, kills or cargo,
+  and nothing about your missiles beyond missile mode being selected.
 - Records and favourites start from the day you first use it.
 - The game gives no unit for radiation, so it is shown as a plain number.
 - The Windows version is new and has had little testing.
